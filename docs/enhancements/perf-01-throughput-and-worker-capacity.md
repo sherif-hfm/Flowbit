@@ -22,7 +22,7 @@ Keep a deployment fast as its data grows, then raise how much work it carries, i
 5. Run fewer database statements for each transition.
 6. Store less for each completed instance.
 
-The first release is phases 1 to 3. Each later phase is planned and released on its own.
+The first release is phases 1 to 3. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
 
 ## Why it adds value
 
@@ -89,7 +89,8 @@ All phases:
 - **Fewer statements for each transition** (phase 5). Target: at most 550 statements for one purchase request, 40% fewer than 908, with every change measured by the statement profile.
 - **Smaller rows** (phase 6). Target: a completed purchase request adds at most 35 KB.
 - **Remaining evidence.** Scaling with PostgreSQL on its own server, a long run at half the saturation rate, the cause of the stalls, and data more varied than nine copies of one run.
-- Parallel delivery of one large broadcast stays with [EVENT-04G](event-04g-parallel-signal-delivery.md), and the webhook delivery targets with [INT-02](int-02-webhook-verification-follow-ups.md).
+- **A capture lookup that does not depend on statistics** ([plan](#webhook-capture-lookup-effort-s-one-migration)). Targets, with 100 active subscriptions and statistics taken while all of them were paused: 1,001 calls of the lookup take at most 150 ms in psql, against 952–1,011 ms, in a table that holds only those 100 subscriptions. The 1,000-child stop commit takes at most twice as long as without subscriptions, against 6.7 times. The lookup returns the same revision ids, in the same order, as today.
+- Parallel delivery of one large broadcast stays with [EVENT-04G](event-04g-parallel-signal-delivery.md), and the webhook delivery targets were measured and met in [INT-02](int-02-webhook-verification-follow-ups.md), which is Done.
 
 ## Current state
 
@@ -126,8 +127,21 @@ From [many open tasks](../deployment.md#many-open-tasks):
 ### External calls, webhooks, and replicas
 
 - **A synchronous REST call holds its transaction** ([REST service tasks](../deployment.md#rest-service-tasks)). With 1-second calls and 64 users, up to 54 of the API's 60 connections waited idle inside a transaction. A Worker job holds none, but one Worker finished only about 5 one-second calls per second, because it runs 6 at once.
-- **Webhooks** ([webhooks](../deployment.md#webhooks)). Capture and fanout cost 7–11% of purchase throughput with 1 to 100 subscriptions. Delivery reached 22.6 per second for one subscription and 94.7 for ten, slightly below [INT-02](int-02-webhook-verification-follow-ups.md)'s targets; with delivery on beside the load, throughput fell 20%.
+- **Webhooks** ([webhooks](../deployment.md#webhooks)). Capture and fanout cost 6–11% of purchase throughput with 1 to 100 subscriptions, and 6–10% of concurrent starts. With delivery on beside the load, throughput fell 20%. [INT-02](int-02-webhook-verification-follow-ups.md#performance-package-a-2026-11-27) measured delivery again with no other load. One subscription received 25.7–26.1 per second and ten 110.8–111.8, which meets its targets; the rates of 22.6 and 94.7 had been measured beside the load. INT-02 left two observations for the user to place: finalize's lock on a subscription's dispatch-state row is most of a delivery's database time, and two thirds of the acquisitions with one subscription find nothing. It also found the [capture lookup](#webhook-capture-depends-on-subscription-statistics) below, which the user placed here on 2026-11-27.
 - **Replicas are correct, not faster here** ([several processes](../deployment.md#several-api-and-worker-processes)). Two APIs and two Workers ran every case with no job done twice and no deadlock, also when one Worker was killed. On four processors a second Worker shortened job waits but did not raise throughput.
+
+### Webhook capture depends on subscription statistics
+
+Found on 2026-11-27 by [INT-02](int-02-webhook-verification-follow-ups.md#the-1000-child-commit-measured), at commit `e1ffd38`, and placed here by the user the same day. Nothing is changed yet.
+
+- **What it is.** Every capture trigger calls `flowbit.lifecycle_event_targets(event_type, workflow_key)` once for each event it records. The function is defined in the migration `AddOutboundLifecycleWebhooks`. It joins `webhook_subscriptions` in state `active` to `webhook_subscription_revisions` through `CurrentRevisionId`, and returns the matching revision ids.
+- **What goes wrong.** Statistics taken while most subscriptions were paused, as right after creating them, make the planner expect one active subscription. It then joins in a nested loop that reads every revision row for each active subscription, testing the event-type array of each.
+- **Its cost.** In one database with 100 active subscriptions and 100 revision rows, 1,001 calls took 952–1,011 ms in psql. After `ANALYZE` they took 51–56 ms, with a hash join. Inside the triggers, `pg_stat_user_functions` charged the function 0.97 ms a call.
+- **It needs a small table.** With 200 subscriptions in the table, 100 of them archived, the same stale statistics gave an index lookup for each active subscription: 124–137 ms, against 81–84 ms after `ANALYZE`. The slow plan appears when the estimate is wrong and the revisions table is small enough that the planner scans it. Fewer than 100 active subscriptions were not measured.
+- **The effect on a large commit.** A 1,000-child multi-instance task's commits took 1.3–1.4 seconds to start and 1.4–1.8 seconds to stop, against about 0.46 and 0.37–0.41 seconds once the statistics were current. Without subscriptions they took 0.30 and 0.21 seconds. Every captured event pays the same cost, not only large commits.
+- **How long it lasts.** Until autovacuum analyzes `webhook_subscriptions`, which needs 50 rows plus a tenth of the table changed since the last analysis. In the runs that took about a minute. A deployment that changes fewer rows than that keeps the slow plan.
+- **The other lookup is not affected.** `flowbit.lifecycle_capture_wanted` joins the same tables in an `EXISTS` that stops at the first match. It cost 0.02 ms a call in the slow state.
+- **Today's mitigation.** The [deployment guide](../deployment.md#webhooks) tells operators to run `ANALYZE flowbit.webhook_subscriptions, flowbit.webhook_subscription_revisions;` after creating or resuming many subscriptions. The load test's `--mi-commit` analyzes after each change of its subscriptions, so it measures only the steady state.
 
 ### Statements for one purchase request
 
@@ -230,6 +244,12 @@ Later phases:
 - **Savepoints.** Does any path depend on EF's automatic savepoint to continue a transaction after a failed save?
 - **Synchronous REST calls.** Should saving warn about a service task without `asyncBefore` whose timeout is long?
 - **How far to go.** What throughput is enough? Phase 5 is the costly one, and its target should come from a real deployment's needs.
+- **The capture lookup.** Which fix should it get?
+  - Rewrite `lifecycle_event_targets` so that no row estimate can multiply its work, for example by reading each active subscription's current revision through its primary key.
+  - Or refresh the statistics when subscriptions change state.
+  - Or both.
+
+  Should it ship with phase 1, or on its own?
 
 ## Plan
 
@@ -247,6 +267,7 @@ No phase is meant to change what a workflow does, what an API returns, or what a
 | 4. Worker job picking | Medium | A mistake could starve timer jobs in place of activity jobs, or break the one-job-for-each-instance rule. Under overload, timers start later than today because activity jobs take a share. | The change stays inside job leasing. The existing lease and fairness tests keep running, and a new test holds a backlog of each class. |
 | 5. Fewer statements | High | This phase edits the transaction code of the engine. A reused row can be stale, a combined save can change the order that webhook capture or an error boundary sees, and such faults may show only under concurrency. | One step at a time, each behind the existing engine tests, the lock-order and capture tests, and a rerun of the load test. A step that cannot be shown safe is dropped. |
 | 6. Smaller rows | Medium | Moving the snapshots out of `node_executions` needs a migration and changes what the node-activity pages read. | A migration with a backfill, the node-execution API tests, and a browser check of the Activity pages. |
+| Capture lookup | Medium | The function runs inside the commit of every captured transition. A mistake could record an event for the wrong subscriptions, miss one, or fail the commit. | The capture tests, a test that compares the old and the new function over generated subscriptions, and the whole-suite producer sweep. |
 
 What is verified so far: with automatic preparation on, about 2,100 purchase requests and 1,050 timer and signal cases completed without a failure, on a small database. That covers the paths the load test uses and nothing else. The test suites have not been run with the settings, and no other change in this plan has been tried.
 
@@ -314,6 +335,17 @@ Run the statement profile before and after each step, and land each step on its 
 
 1. Measure what fills a `node_executions` row, and store its role and node snapshots once for each task or policy if they repeat.
 2. Decide from the history database whether any table needs partitioning. Record the decision either way.
+
+### Webhook capture lookup (effort S, one migration)
+
+Not a phase; it can ship with phase 1 or on its own, as the open question decides. No step may change which subscriptions an event reaches, the order of their ids, or the capture rules of [INT-01](int-01-outbound-lifecycle-webhooks.md).
+
+1. Make the problem repeatable. Give the load test an option that leaves out `--mi-commit`'s analysis. Keep INT-02's psql check as a script under `Flowbit/tools/LifecycleLoadTest/sql/`. The check takes the statistics while the subscriptions are paused, resumes them, and times 1,001 calls, once in a table of 100 subscriptions and once with 100 archived ones beside them. Add a setting with fewer active subscriptions, which INT-02 did not measure.
+2. Write the fix the open question chooses, in a migration that replaces `flowbit.lifecycle_event_targets` and keeps its signature, its `STABLE` and `SECURITY INVOKER` markings, and its `search_path`.
+3. Add a test that compares the old and the new function over generated subscriptions: every state, a family filter or none, every event type, and several revisions for one subscription. Run the capture test classes and the whole-suite producer sweep with `FLOWBIT_TEST_LIFECYCLE_CAPTURE=all`.
+4. Measure the psql check and `--mi-commit` with 100 subscriptions, with the analysis and without it, two runs each. Record them here and in [capacity planning](../deployment.md#webhooks).
+5. If the targets hold without the analysis, remove the `ANALYZE` advice from the deployment guide and the analysis from the load test, or keep both and say why.
+6. Update the [database schema reference](../database-schema.md) for the replaced function, and INT-02's finding.
 
 ### Remaining evidence
 

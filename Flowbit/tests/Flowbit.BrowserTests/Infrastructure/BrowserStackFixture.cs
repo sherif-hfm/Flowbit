@@ -53,6 +53,7 @@ public sealed class BrowserStackFixture : IAsyncLifetime
     private HostedProcess? ui;
     private HostedProcess? worker;
     private int workerNumber;
+    private readonly List<OwnedWorker> additionalWorkers = [];
     private RecordingApiProxy? apiProxy;
     public RecordingApiProxy ApiProxy => apiProxy ?? throw new InvalidOperationException("The response proxy is available only in an initialized acceptance stack.");
     private EditorStaticHost? editorHost;
@@ -302,6 +303,10 @@ public sealed class BrowserStackFixture : IAsyncLifetime
             ui = null;
         }
         await RunStepAsync("stop worker", StopWorkerAsync);
+        foreach (var additional in AdditionalWorkers)
+        {
+            await RunStepAsync($"stop {additional.Name}", additional.StopAsync);
+        }
         if (apiProxy is not null)
         {
             await RunStepAsync("stop API recording proxy", () => apiProxy.DisposeAsync().AsTask());
@@ -376,6 +381,8 @@ public sealed class BrowserStackFixture : IAsyncLifetime
         if (acceptance is null) throw new InvalidOperationException("A smoke stack cannot interrupt its database; use CreateForAcceptance.");
         if (postgres is null) throw new InvalidOperationException("The owned database has not been initialized.");
         if (worker is { HasExited: false }) throw new InvalidOperationException("Stop the owned Worker before interrupting its database.");
+        if (AdditionalWorkers.FirstOrDefault(item => item.IsRunning) is { } running)
+            throw new InvalidOperationException($"Stop the owned {running.Name} before interrupting its database.");
         if (databaseStoppedForFailure) return;
         databaseStoppedForFailure = true;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -482,15 +489,77 @@ public sealed class BrowserStackFixture : IAsyncLifetime
         if (worker is { HasExited: false }) return;
         if (worker is not null) await StopWorkerAsync();
         var directory = acceptance.WorkerHostDirectory ?? Path.Combine(RepositoryRoot, "artifacts", "browser", "hosts", "worker");
+        worker = HostedProcess.Start($"worker-{++workerNumber}", Path.Combine(directory, "Flowbit.Worker.dll"),
+            directory, RunDirectory, CreateWorkerEnvironment(), CreateProbeClient(), readyTimeout: ApplicationReadyTimeout);
+        var address = await worker.WaitForReadyAsync("/health/ready", CancellationToken.None);
+        await WriteSetupLogAsync($"Owned Worker {workerNumber} ready at {address}.");
+        await WriteManifestAsync();
+    }
+
+    /// <summary>
+    /// Starts one more Worker beside the default one, with optional settings of its own, and returns its handle.
+    /// The fixture tracks every Worker it started: teardown stops them all, the manifest and the setup log name
+    /// them, and the database cannot be interrupted while any runs. The settings use <c>Section__Key</c> names and
+    /// cannot replace a value the fixture owns, as with <see cref="BrowserAcceptanceOptions.HostSettings"/>.
+    /// </summary>
+    public async Task<OwnedWorker> StartAdditionalWorkerAsync(IReadOnlyDictionary<string, string>? settings = null)
+    {
+        if (acceptance is null) throw new InvalidOperationException("A smoke stack cannot start a Worker; use CreateForAcceptance.");
+        var directory = acceptance.WorkerHostDirectory ?? Path.Combine(RepositoryRoot, "artifacts", "browser", "hosts", "worker");
+        var environment = CreateWorkerEnvironment();
+        foreach (var (key, value) in settings ?? new Dictionary<string, string>())
+        {
+            var segments = key.Split("__");
+            if (segments.Length < 2 || segments.Any(segment => segment.Length == 0
+                    || segment.Any(character => !char.IsAsciiLetterOrDigit(character))))
+                throw new ArgumentException($"Worker setting '{key}' must be Section__Key with alphanumeric segments.");
+            if (environment.Keys.Any(existing => string.Equals(existing, key, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException($"Worker setting '{key}' would replace a value the fixture owns.");
+            environment[key] = value;
+        }
+
+        var name = $"worker-{++workerNumber}";
+        var process = HostedProcess.Start(name, Path.Combine(directory, "Flowbit.Worker.dll"),
+            directory, RunDirectory, environment, CreateProbeClient(), readyTimeout: ApplicationReadyTimeout);
+        var handle = new OwnedWorker(this, name, process);
+        lock (manifestGate)
+        {
+            additionalWorkers.Add(handle);
+        }
+        try
+        {
+            handle.HealthAddress = await process.WaitForReadyAsync("/health/ready", CancellationToken.None);
+        }
+        catch
+        {
+            await handle.StopAsync();
+            throw;
+        }
+        await WriteSetupLogAsync($"Owned additional {name} ready at {handle.HealthAddress}" +
+            (settings is { Count: > 0 } ? $" with {string.Join(", ", settings.Keys)}." : "."));
+        await WriteManifestAsync();
+        return handle;
+    }
+
+    private IReadOnlyList<OwnedWorker> AdditionalWorkers
+    {
+        get { lock (manifestGate) return [.. additionalWorkers]; }
+    }
+
+    internal async Task OnAdditionalWorkerEndedAsync(OwnedWorker ended, bool killed)
+    {
+        await WriteSetupLogAsync($"Owned additional {ended.Name} {(killed ? "killed" : "stopped")}.");
+        await WriteManifestAsync();
+    }
+
+    private Dictionary<string, string?> CreateWorkerEnvironment()
+    {
         var environment = CreateRuntimeEnvironment();
         environment["FlowbitWorker__HealthListenUrl"] = "http://127.0.0.1:0";
         // Keep production lease/retry durations. Only idle discovery is faster in the fixture.
         environment["FlowbitWorker__PollMilliseconds"] = "100";
         environment["FlowbitWorker__IdleBackoffMilliseconds"] = "500";
-        worker = HostedProcess.Start($"worker-{++workerNumber}", Path.Combine(directory, "Flowbit.Worker.dll"),
-            directory, RunDirectory, environment, CreateProbeClient(), readyTimeout: ApplicationReadyTimeout);
-        var address = await worker.WaitForReadyAsync("/health/ready", CancellationToken.None);
-        await WriteSetupLogAsync($"Owned Worker {workerNumber} ready at {address}.");
+        return environment;
     }
 
     public async Task StopWorkerAsync()
@@ -552,9 +621,11 @@ public sealed class BrowserStackFixture : IAsyncLifetime
         }
 
         string[] scenarios;
+        object[] workers;
         lock (manifestGate)
         {
             scenarios = [.. scenarioNames];
+            workers = [.. additionalWorkers.Select(item => new { name = item.Name, healthAddress = item.HealthAddress, running = item.IsRunning, killed = item.WasKilled })];
         }
 
         var payload = new
@@ -568,11 +639,17 @@ public sealed class BrowserStackFixture : IAsyncLifetime
             aiModels = aiProvider is null ? null : new { defaultModelId = FlashModelId, flashReasoning = FlashReasoning },
             acceptance = IsAcceptance,
             workerStarts = workerNumber,
+            defaultWorkerRunning = worker is { HasExited: false },
+            additionalWorkers = workers,
             apiProxyBaseAddress = apiProxy?.BaseAddress,
             apiHostDirectory = acceptance?.ApiHostDirectory,
             uiHostDirectory = acceptance?.UiHostDirectory,
             workerHostDirectory = acceptance?.WorkerHostDirectory,
-            hostSettings = acceptance?.HostSettings,
+            // A password or secret a collection configures stays out of the run's artifacts.
+            hostSettings = acceptance?.HostSettings.ToDictionary(
+                setting => setting.Key,
+                setting => setting.Key.Contains("Password", StringComparison.OrdinalIgnoreCase)
+                    || setting.Key.Contains("Secret", StringComparison.OrdinalIgnoreCase) ? "(redacted)" : setting.Value),
             scenarios,
         };
         try

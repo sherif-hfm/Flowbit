@@ -294,7 +294,10 @@ The separate local Worker-enabled acceptance suite at
 files and the existing GitHub CI jobs. Its
 [README](Flowbit/tests/Flowbit.BrowserAcceptanceTests/README.md) documents the
 explicit durable stack, fixture-owned Worker lifecycle, real API response gates,
-historical-host overrides and evidence. The ordinary smoke fixture remains
+historical-host overrides and evidence. A stack may own several Workers
+(`StartAdditionalWorkerAsync`, with a hard `KillAsync`), and the webhook collection
+owns a verifying webhook receiver whose scripted answers never change Flowbit's
+requests or rows. The ordinary smoke fixture remains
 Worker-free. Test-only gates must forward real API responses unchanged and must
 not inject application state or edit database rows to manufacture acceptance.
 

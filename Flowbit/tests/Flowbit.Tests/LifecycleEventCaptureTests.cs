@@ -27,10 +27,11 @@ namespace Flowbit.Tests;
 
 /// <summary>
 /// Lifecycle capture runs in deferred PostgreSQL triggers, so every producer path is exercised through the real
-/// API and through raw SQL, with no application producer code.
+/// API and through raw SQL, with no application producer code. The message-start and administrative-action
+/// producers (INT-02) have files of their own.
 /// </summary>
 [Collection(PostgresApiCollection.Name)]
-public sealed class LifecycleEventCaptureTests(PostgresApiFixture fixture)
+public sealed partial class LifecycleEventCaptureTests(PostgresApiFixture fixture)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly string[] AllTypes = [.. LifecycleEventTypes.Subscribable];
@@ -1338,12 +1339,17 @@ public sealed class LifecycleEventCaptureTests(PostgresApiFixture fixture)
         await command.ExecuteNonQueryAsync();
     }
 
+    /// <summary>
+    /// Sends an authenticated request. The test host adds the admin role to every caller unless
+    /// <paramref name="suppressAdmin"/> asks it not to.
+    /// </summary>
     private async Task<HttpResponseMessage> SendAsync(
         HttpMethod method,
         string path,
         object? body = null,
         string user = "test-admin",
-        string roles = "User")
+        string roles = "User",
+        bool suppressAdmin = false)
     {
         var request = new HttpRequestMessage(method, path);
         if (body is not null)
@@ -1351,6 +1357,10 @@ public sealed class LifecycleEventCaptureTests(PostgresApiFixture fixture)
             request.Content = JsonContent.Create(body, options: JsonOptions);
         }
         ApiTestAuth.Authorize(request, user, roles.Split(','));
+        if (suppressAdmin)
+        {
+            request.Headers.TryAddWithoutValidation("X-Test-Suppress-Admin", "true");
+        }
         return await fixture.Client.SendAsync(request);
     }
 
@@ -1389,6 +1399,9 @@ public sealed class LifecycleEventCaptureTests(PostgresApiFixture fixture)
 
     private static string[] InstanceEventTypes(IEnumerable<CapturedLifecycleEvent> events) =>
         [.. events.Where(item => item.SourceTable == "workflow_instances").Select(item => item.Type)];
+
+    private Task AssertProducerIdentitiesAsync(IEnumerable<CapturedLifecycleEvent> events, params string[] absent) =>
+        LifecycleEventIdentities.AssertAsync(fixture, events, absent);
 
     /// <summary>The acting branch completed its task, the sibling branch's task was cancelled, and the instance completed.</summary>
     private static void AssertSiblingCancelled(

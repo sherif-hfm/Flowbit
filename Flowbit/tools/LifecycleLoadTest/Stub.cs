@@ -13,17 +13,21 @@ using Microsoft.Extensions.Logging;
 /// Stands in for the external services that the REST examples call and for webhook receivers. Every
 /// route answers after a fixed delay and records what arrived, so a run can check that each call
 /// happened as often as it should: once for a job that succeeds, twice for one that fails once, and
-/// once per webhook delivery with a valid signature.
+/// once per webhook delivery with a valid signature. A webhook receiver may hold several secrets, as
+/// a receiver does during a rotation's overlap, and the report says which of them verified.
 /// </summary>
 sealed class LoadStub : IAsyncDisposable
 {
     private readonly WebApplication _app;
     private readonly int _delayMilliseconds;
     private readonly ConcurrentDictionary<long, RetryJob> _jobs = new();
-    private readonly ConcurrentDictionary<int, byte[]> _secrets = new();
+    private readonly ConcurrentDictionary<int, byte[][]> _secrets = new();
+    private readonly ConcurrentDictionary<(int Index, int Secret), long> _verified = new();
+    private readonly ConcurrentDictionary<int, ReceiverCounts> _receivers = new();
     private readonly ConcurrentDictionary<string, int> _deliveries = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _eventTypes = new(StringComparer.Ordinal);
     private readonly ConcurrentBag<double> _lags = [];
+    private readonly ConcurrentBag<double> _answers = [];
     private long _orders;
     private long _hooks;
     private long _duplicates;
@@ -65,8 +69,15 @@ sealed class LoadStub : IAsyncDisposable
         return stub;
     }
 
-    public void RegisterSecret(int index, string secret) =>
-        _secrets[index] = Convert.FromBase64String(secret.StartsWith("whsec_", StringComparison.Ordinal) ? secret[6..] : secret);
+    /// <summary>Adds a secret to a receiver's list; a delivery is valid when any of them verifies it.</summary>
+    public void RegisterSecret(int index, string secret)
+    {
+        var key = Convert.FromBase64String(secret.StartsWith("whsec_", StringComparison.Ordinal) ? secret[6..] : secret);
+        _secrets.AddOrUpdate(index, [key], (_, keys) => keys.Any(k => k.AsSpan().SequenceEqual(key)) ? keys : [.. keys, key]);
+    }
+
+    /// <summary>Whether a receiver has more than one secret, or every receiver's secrets came from --stub-secret.</summary>
+    public bool ReportEachReceiver { get; set; }
 
     /// <summary>Starts the delivery window at the run's start rather than at a test delivery before it.</summary>
     public void ResetHookClock()
@@ -105,6 +116,33 @@ sealed class LoadStub : IAsyncDisposable
             if (!_eventTypes.IsEmpty)
                 yield return "Stub: deliveries by type: " + string.Join(", ",
                     _eventTypes.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value:N0}"));
+            var answers = _answers.OrderBy(x => x).ToArray();
+            if (answers.Length > 0)
+                yield return $"Stub: webhook answer time, from a request's arrival to its response, p50 {Pick(answers, .5):F1} ms, " +
+                    $"p95 {Pick(answers, .95):F1} ms, max {answers[^1]:F1} ms over {answers.Length:N0} answers " +
+                    $"(the delay asked for is {_delayMilliseconds} ms)";
+            foreach (var line in ReceiverReport())
+                yield return line;
+        }
+    }
+
+    // One line for each receiver: requests, distinct events, repeats, and how many requests each of its secrets
+    // verified. Printed when a receiver holds several secrets or the stub runs alone.
+    private IEnumerable<string> ReceiverReport()
+    {
+        var indexes = _secrets.Keys.Union(_receivers.Keys).Order().ToArray();
+        if (!ReportEachReceiver && !_secrets.Values.Any(keys => keys.Length > 1))
+            yield break;
+        foreach (var index in indexes)
+        {
+            var counts = _receivers.GetValueOrDefault(index) ?? new ReceiverCounts();
+            var secrets = _secrets.GetValueOrDefault(index) ?? [];
+            var verified = secrets.Length == 0
+                ? "no secret registered"
+                : string.Join(", ", secrets.Select((_, i) => $"secret {i + 1} verified {_verified.GetValueOrDefault((index, i)):N0}"));
+            yield return $"Stub: /hooks/{index}: {Interlocked.Read(ref counts.Requests):N0} requests, " +
+                $"{Interlocked.Read(ref counts.Events):N0} distinct webhook-ids, repeated {Interlocked.Read(ref counts.Repeats):N0}, " +
+                $"none of the secrets verified {Interlocked.Read(ref counts.Unverified):N0}; {verified}";
         }
     }
 
@@ -159,18 +197,43 @@ sealed class LoadStub : IAsyncDisposable
 
     private async Task HookAsync(HttpContext context)
     {
+        var answer = System.Diagnostics.Stopwatch.StartNew();
         var arrived = DateTimeOffset.UtcNow;
         using var buffer = new MemoryStream();
         await context.Request.Body.CopyToAsync(buffer);
         var body = buffer.ToArray();
         var index = int.Parse((string)context.Request.RouteValues["index"]!, CultureInfo.InvariantCulture);
         var id = context.Request.Headers["webhook-id"].ToString();
-        if (!_secrets.TryGetValue(index, out var key))
+        var receiver = _receivers.GetOrAdd(index, _ => new ReceiverCounts());
+        Interlocked.Increment(ref receiver.Requests);
+        if (!_secrets.TryGetValue(index, out var keys))
             Interlocked.Increment(ref _unknownReceivers);
-        else if (!Verify(key, id, context.Request.Headers["webhook-timestamp"].ToString(), body, context.Request.Headers["webhook-signature"].ToString()))
-            Interlocked.Increment(ref _badSignatures);
+        else
+        {
+            var timestamp = context.Request.Headers["webhook-timestamp"].ToString();
+            var signature = context.Request.Headers["webhook-signature"].ToString();
+            var any = false;
+            for (var i = 0; i < keys.Length; i++)
+            {
+                if (!Verify(keys[i], id, timestamp, body, signature)) continue;
+                any = true;
+                _verified.AddOrUpdate((index, i), 1, (_, count) => count + 1);
+            }
+
+            if (!any)
+            {
+                Interlocked.Increment(ref _badSignatures);
+                Interlocked.Increment(ref receiver.Unverified);
+            }
+        }
+
         if (_deliveries.AddOrUpdate($"{index}:{id}", 1, (_, count) => count + 1) > 1)
+        {
             Interlocked.Increment(ref _duplicates);
+            Interlocked.Increment(ref receiver.Repeats);
+        }
+        else
+            Interlocked.Increment(ref receiver.Events);
 
         try
         {
@@ -187,8 +250,13 @@ sealed class LoadStub : IAsyncDisposable
         Interlocked.Increment(ref _hooks);
         Interlocked.CompareExchange(ref _firstHookTicks, arrived.UtcTicks, 0);
         Interlocked.Exchange(ref _lastHookTicks, arrived.UtcTicks);
-        await Task.Delay(_delayMilliseconds);
+        if (_delayMilliseconds > 0)
+            await Task.Delay(_delayMilliseconds);
         context.Response.StatusCode = StatusCodes.Status200OK;
+        // The answer time ends when the response has been handed to the connection, so it includes a timer
+        // that fires late, which Task.Delay can do by up to a timer tick.
+        await context.Response.CompleteAsync();
+        _answers.Add(answer.Elapsed.TotalMilliseconds);
     }
 
     // Standard Webhooks v1: HMAC-SHA256 over "id.timestamp." and the exact body; the header may carry several entries.
@@ -205,6 +273,14 @@ sealed class LoadStub : IAsyncDisposable
 
     private static double Pick(double[] sorted, double p) =>
         sorted[Math.Clamp((int)Math.Ceiling(p * sorted.Length) - 1, 0, sorted.Length - 1)];
+
+    private sealed class ReceiverCounts
+    {
+        public long Requests;
+        public long Events;
+        public long Repeats;
+        public long Unverified;
+    }
 
     private sealed class RetryJob(string scenario)
     {

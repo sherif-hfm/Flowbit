@@ -108,7 +108,7 @@ Checked and left unchanged:
 
 After these changes, the six affected classes ran again: 175 of 175 passed in 1 m 3 s (`SignalBroadcastLifecycleEventTests`, `WebhookApiTests`, `WebhooksUiTests`, `DatabaseSchemaTests`, `LifecycleEventCaptureTests`, `WebhookDispatchTests`). They change tests and documentation only, so the browser suites, the acceptance scenarios, and the manual check were not repeated.
 
-Not covered by this item, as planned: a saved subscription and its deliveries in a repeatable browser scenario stay with [INT-02](int-02-webhook-verification-follow-ups.md), and capture cost under load was not measured.
+Not covered by this item, as planned: a saved subscription and its deliveries in a repeatable browser scenario stay with [INT-02](int-02-webhook-verification-follow-ups.md), and capture cost under load was not measured. INT-02 added that scenario, W7, on 2026-11-27; it did not measure the capture cost of broadcast events apart from the other types.
 
 ### Plan review of 2026-11-23
 

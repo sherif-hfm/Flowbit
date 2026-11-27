@@ -1109,7 +1109,7 @@ Data-repair scripts that change those five tables and must not announce their ch
 
 ### Signing keys and the key ring
 
-Subscriber secrets are protected with ASP.NET Data Protection under the application name `Flowbit.Webhooks`. Its key ring is stored in `flowbit.webhook_data_protection_keys`, so the API (which creates and rotates secrets) and the Workers (which sign) share it without a shared volume. Every ring key is wrapped with the configured certificate, so database backups contain only wrapped keys. There is no fallback to machine-local or ephemeral keys. Key protection is unavailable on a host without a usable certificate, and on a host whose certificates cannot unwrap every key in the ring: there create, rotate, test, resume, and retry return `503`, and the Worker sends nothing and, when delivery is enabled, reports `Degraded` readiness with the reason. A delivery whose own secret cannot be decrypted even after the ring is reloaded fails with `signing_unavailable`; rotate that subscription's secret, then retry it.
+Subscriber secrets are protected with ASP.NET Data Protection under the application name `Flowbit.Webhooks`. Its key ring is stored in `flowbit.webhook_data_protection_keys`, so the API (which creates and rotates secrets) and the Workers (which sign) share it without a shared volume. Every ring key is wrapped with the configured certificate, so database backups contain only wrapped keys. There is no fallback to machine-local or ephemeral keys. Key protection is unavailable on a host without a usable certificate, and on a host whose certificates cannot unwrap every key in the ring: there create, rotate, test, resume, and retry return `503` with the reason, and the Worker sends nothing and, when delivery is enabled, reports `Degraded` readiness and logs the reason in its health check's warning. A delivery whose own secret cannot be decrypted even after the ring is reloaded fails with `signing_unavailable`. Revoke that subscription's previous key if it has one, rotate its secret with no overlap, then retry the delivery: a rotation with an overlap keeps the unreadable key in use, and deliveries keep failing.
 
 Create a certificate for each environment and give only the API and Worker read access to it. PowerShell:
 
@@ -1129,14 +1129,42 @@ openssl pkcs12 -export -inkey dev/webhooks/webhook-keys.key -in dev/webhooks/web
 rm dev/webhooks/webhook-keys.key dev/webhooks/webhook-keys.crt
 ```
 
-`.pfx` files are ignored by Git, and the repository includes the `dev/webhooks` folder, so Docker never creates it with another owner. **Back up the certificate with the database and keep it across restores and upgrades.** To change certificates, configure the new one as `CertificatePath` and the old one under `PreviousCertificates` on every API and Worker. Data Protection rotates its own ring keys automatically; that is separate from rotating a subscriber's secret.
+`.pfx` files are ignored by Git, and the repository includes the `dev/webhooks` folder, so Docker never creates it with another owner. **Back up the certificate with the database and keep it across restores and upgrades.** Data Protection rotates its own ring keys automatically; that is separate from rotating a subscriber's secret.
 
-**If the certificate is lost**, every subscriber secret is unrecoverable, and Flowbit never generates replacement secrets. Hosts stay unavailable while the ring holds keys that no configured certificate can unwrap, so:
+**Restoring a backup.** A database restored with its certificate works on another host and operating system: the subscriptions, their keys, and their outstanding deliveries come back, and receivers verify the restored stack's requests with the secrets they already hold. The certificate may live at another path. As soon as a Worker with delivery on starts, the restored copy sends the backup's pending deliveries to the backup's receivers, signed with their production secrets. Before restoring into a test or staging copy, keep `Webhooks:DeliveryEnabled` off on its Workers. Then archive its subscriptions, or point them at test receivers and discard their outstanding deliveries, before you turn delivery on.
 
-1. Configure a new certificate as `CertificatePath` on every API and Worker, keeping any earlier certificate you still have under `PreviousCertificates`.
-2. Back up the database, then delete the ring keys the lost certificate wrapped. When it was the only certificate, that is every row: `DELETE FROM flowbit.webhook_data_protection_keys;`
-3. Restart the API and Workers, rotate every subscription's secret, and reconfigure each receiver with its new secret.
-4. Retry the deliveries that failed with `signing_unavailable` in bulk.
+**Changing certificates.** Configure the new certificate as `CertificatePath` and the old one under `PreviousCertificates` on every API and Worker. A change does not re-wrap the key ring. Data Protection wraps a ring key once, when it creates it, and creates the next only as the current one nears its expiry, 90 days after its creation by default. Every key that exists at the change therefore stays wrapped by the old certificate, and so do the secrets created after the change, until the next key appears. Keep the old certificate under `PreviousCertificates` while any row it wrapped remains. A host without it is unavailable. Flowbit cannot re-wrap rows, and deleting them makes every secret they protect unreadable, which is the certificate-loss procedure below.
+
+Each row of `flowbit.webhook_data_protection_keys` embeds the certificate that wrapped it. To see which rows a certificate wrapped, compare fingerprints. SQL:
+
+```sql
+SELECT "Id", "FriendlyName",
+       encode(sha256(decode(substring("Xml" from '<X509Certificate>([^<]*)</X509Certificate>'), 'base64')), 'hex') AS certificate_sha256
+FROM flowbit.webhook_data_protection_keys ORDER BY "Id";
+```
+
+PowerShell:
+
+```powershell
+$certificate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path dev/webhooks/webhook-keys.pfx), "flowbit-local-webhooks")
+[System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($certificate.RawData)).Replace('-', '').ToLowerInvariant()
+```
+
+Bash:
+
+```bash
+openssl pkcs12 -in dev/webhooks/webhook-keys.pfx -nokeys -passin pass:flowbit-local-webhooks | openssl x509 -outform der | sha256sum
+```
+
+OpenSSL 3 may need `-legacy` on `openssl pkcs12` for a file exported with an older algorithm.
+
+**If the certificate is lost**, every subscriber secret is unrecoverable, and Flowbit never generates replacement secrets. Hosts stay unavailable while the ring holds keys that no configured certificate can unwrap. Recover in this order, because the hosts notice deleted ring rows within seconds, without a restart. From then on a Worker with delivery on fails every pending delivery of an active subscription with `signing_unavailable` at once:
+
+1. Set `Webhooks:DeliveryEnabled=false` on every Worker and restart it. Captured events then keep their deliveries pending. A Worker whose delivery is off reports `Healthy` readiness even while key protection is unavailable; the `503` of a create or test still names the problem. Pausing subscriptions also holds their deliveries, but a paused subscription captures nothing new.
+2. Configure a new certificate as `CertificatePath` on every API and Worker, keeping any earlier certificate you still have under `PreviousCertificates`, and restart them.
+3. Back up the database, then delete the ring keys the lost certificate wrapped; their certificate fingerprints show which they are. When it was the only certificate, that is every row: `DELETE FROM flowbit.webhook_data_protection_keys;`
+4. For every subscription, rotate its secret with no overlap, `"overlapSeconds": 0`, and reconfigure its receiver with the new secret. No restart is needed after the delete; the first rotation creates the new ring key. A subscription that still has a previous key in its overlap refuses the rotation with `409` until you revoke that key (`revoke-previous-secret`). Do not keep an overlap: the old key stays `previous`, and every delivery fails with `signing_unavailable` until it is revoked or its overlap ends. The **Rotate secret** form on the Webhooks page starts at an overlap of 3600; enter 0.
+5. Set `Webhooks:DeliveryEnabled=true` again and restart the Workers; resume any subscription you paused. The deliveries held since step 1 are then sent, signed with the new secrets. Deliveries that failed with `signing_unavailable`, because delivery was on when the rows were deleted, need a bulk retry for each subscription. Each request retries up to 1,000; repeat it while `hasMore` is `true`.
 
 ### Rollout
 
@@ -1194,7 +1222,7 @@ The Worker's `/metrics` adds `flowbit_webhooks_capture_enabled`, `flowbit_webhoo
 | Growing backlog for one subscription | Check `subscriptions_backing_off` and the subscription's health on the Webhooks page. Backoff holds its queue without spending attempts; fix the receiver, or pause the subscription. Lower its concurrency if the receiver is overloaded. |
 | A subscription paused itself | `receiverGone` means the receiver answered `410`; `receiverUnavailable` means 72 hours of continuous backoff whose probes kept failing. A backoff that went more than an hour without a probe, for example because its queue emptied, starts again at the next failure instead. Fix the receiver, resume, then retry failed deliveries in bulk. Nothing is backfilled for the paused period. |
 | Many failed deliveries | Filter by failure code. Correct the cause, then retry in bulk, or discard what the receiver no longer needs. Failed deliveries are kept until retried or discarded. |
-| Readiness `Degraded` with key protection | Restore the certificate configuration on that host. When the reason says the ring cannot be unwrapped, add the earlier certificate under `PreviousCertificates`. If the certificate is lost, follow the recovery steps above. |
+| Readiness `Degraded` with key protection | Read the reason in the Worker's log (the `webhooks` health check's warning) or in the `503` of a create or test. Restore the certificate configuration on that host. Putting the right file back at the configured path is enough: hosts recover within seconds without a restart. When the reason says the ring cannot be unwrapped, add the earlier certificate under `PreviousCertificates`. If the certificate is lost, follow the recovery steps above. |
 | A trigger defect blocks commits | Turn capture off (emergency stop above), fix forward, then turn it back on. Transitions committed meanwhile are not recorded. |
 | `lifecycle_events` or deliveries grow | Configure the `webhookDeliveries` and `lifecycleEvents` [retention](#retention-and-backup) categories. Audit entries, subscription revisions, and the key ring are kept indefinitely in this release; include them in sizing. |
 
@@ -1361,21 +1389,26 @@ A service task with `asyncBefore` is a Worker job that calls the service between
 
 ### Webhooks
 
-Recorded the same day with the load test's stub as the [receiver](../Flowbit/tools/LifecycleLoadTest/README.md#rest-service-tasks-and-webhooks), answering each delivery after 100 ms, and the default webhook settings: 4 concurrent sends per subscription and 16 per Worker. Every subscription took every event type; a purchase request raised about 15 events.
+Recorded on 2026-11-25 and repeated on 2026-11-27 for [INT-02](enhancements/int-02-webhook-verification-follow-ups.md#performance-package-a-2026-11-27), on the same machine. The load test's stub was the [receiver](../Flowbit/tools/LifecycleLoadTest/README.md#rest-service-tasks-and-webhooks), and the webhook settings were the defaults: 4 concurrent sends per subscription and 16 per Worker. Every subscription took every event type; a purchase request raised about 15 events. Figures from 2026-11-27 come from two runs or more.
 
-Capture and fanout alone, with delivery turned off on the Worker, 8 purchase-request users, and 3 minutes per run:
+Capture and fanout alone, with delivery turned off on the Worker, 8 purchase-request users, and 3 minutes per run. The row for 10 subscriptions is one run of 2026-11-25, compared with that day's 3.75 requests per second without subscriptions:
 
 | Subscriptions | Purchase requests per second | Change | Database growth per request |
 | ---: | ---: | ---: | ---: |
-| 0 | 3.75 | — | 51 KB |
-| 1 | 3.47 | −7% | 72 KB |
+| 0 | 3.64, 3.76 | — | 52–59 KB |
+| 1 | 3.48, 3.44 | −6% | 63–69 KB |
 | 10 | 3.39 | −10% | 134 KB |
-| 100 | 3.32 | −11% | 790 KB |
+| 100 | 3.23, 3.34 | −11% | 765–795 KB |
 
-- **Delivery rate.** While a backlog drained, one subscription received 22.6 deliveries per second and ten together 94.7 per second. The host was 40–66% busy, so the send limits, not the processors, set the rate. That is slightly below the targets in [INT-02](enhancements/int-02-webhook-verification-follow-ups.md): 25 and 100 per second.
-- **Delivery under load.** With one subscription and 8 purchase-request users, the requests raised about 42 events per second, more than one subscription delivers, so the backlog grew for the whole run. Deliveries arrived 2 minutes after their event at the median and 2.9 minutes at p95, the queue drained 3 minutes after the run, and purchase requests ran at 2.99 per second, 20% fewer than without webhooks.
+- **Concurrent starts.** With 16 and 32 users only starting purchase requests, capture cost 6% to 10% of the starts per second. At 16 users the median of three runs went from 41.4 per second to 37.7 with one subscription and 37.4 with 100; at 32 users the mean of two went from 44.2 to 41.6 and 39.6. Sessions waiting on a lock rose to about 2 of 32. That fits PostgreSQL committing transactions that notify one at a time, and every transaction that stores an event notifies.
+- **One large commit.** A multi-instance task with 1,000 children records 1,001 events in one commit. With 100 subscriptions the start commit took about 460 ms instead of 295 ms, and the stop commit 375–405 ms instead of 205–215 ms. Each commit added about 1.7 MB to `lifecycle_events`. A Worker then turned the 2,002 events of one round into 200,200 deliveries in about 22 seconds.
+- **Subscription statistics.** The capture triggers look up the active subscriptions for every event. With 100 active subscriptions and PostgreSQL statistics that were missing or taken while they were paused, as right after creating them, that lookup took about 1 ms per event instead of 0.05 ms. The 1,000-child commits then took 1.3–1.8 seconds. The slow plan appeared only while the subscription tables were small: with 100 archived subscriptions beside the 100 active ones, the same statistics cost 0.13 ms per event. Fewer active subscriptions were not measured. Autovacuum corrects the statistics only after 50 rows plus a tenth of the table have changed. After creating or resuming many subscriptions, run `ANALYZE flowbit.webhook_subscriptions, flowbit.webhook_subscription_revisions;`. [PERF-01](enhancements/perf-01-throughput-and-worker-capacity.md#webhook-capture-lookup-effort-s-one-migration) plans a lookup that does not depend on the statistics.
+- **Delivery rate.** A backlog built beforehand was delivered with nothing else running. The stub, asked to answer in 100 ms, answered in 107–109 ms. One subscription then received 25.7–26.1 deliveries per second, and ten together 110.8–111.8. With the delay set for a measured 100 ms answer, the rates were 27.0–27.9 and 113.9–116.1, which meets the targets in [INT-02](enhancements/int-02-webhook-verification-follow-ups.md): 25 and 100 per second. The lower rates of 2026-11-25, 22.6 and 94.7, were measured while purchase requests still ran. Without receiver time, one subscription received 86–89 deliveries per second and ten 220–224, with the host 3.6 of 4 processors busy.
+- **What one delivery costs.** About 9.2 database transactions and 25.5 statements with one subscription, and 7.4 and 24.9 across ten. Half of the transactions are Npgsql's resets of pooled connections, which `pg_stat_database` counts. Around its HTTP request a delivery spends 17–22 ms in the database, most of it in finalize's wait for its subscription's dispatch-state row. The send slots were busy 82–88% of the time.
+- **More sends do not help a full Worker.** With eight subscriptions that together allowed 16 sends, a Worker with 32 sends and a pool of 36 delivered 98.5 per second, against 103.4–103.7 with the default 16.
+- **Delivery under load.** With one subscription and 8 purchase-request users on 2026-11-25, the requests raised about 42 events per second, more than one subscription delivers, so the backlog grew for the whole run. Deliveries arrived 2 minutes after their event at the median and 2.9 minutes at p95, the queue drained 3 minutes after the run, and purchase requests ran at 2.99 per second, 20% fewer than without webhooks.
 - **Correctness.** No delivery repeated or failed, and every signature verified.
-- **Planning.** Multiply the events per second at peak by the subscriptions that take them, and keep the result below the rates above; subscribe each receiver to the event types it needs. Each delivery row adds about 0.5 KB, and lifecycle events and deliveries stay until their [retention](#retention-and-backup) categories remove them.
+- **Planning.** Multiply the events per second at peak by the subscriptions that take them, and keep the result below the rates above; subscribe each receiver to the event types it needs. Each delivery adds about 0.9 KB with its indexes: 944 bytes over 200,200 deliveries. Lifecycle events and deliveries stay until their [retention](#retention-and-backup) categories remove them.
 
 ### Several API and Worker processes
 

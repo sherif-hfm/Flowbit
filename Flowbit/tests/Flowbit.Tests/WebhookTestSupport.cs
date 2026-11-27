@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Flowbit.Service.Models;
 using Flowbit.Shared.Dtos;
+using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
 using Xunit;
@@ -347,4 +348,66 @@ internal static class LifecycleEventBodies
     public static T Deserialize<T>(string body) =>
         JsonSerializer.Deserialize<T>(Encoding.UTF8.GetBytes(body), Json)
         ?? throw new InvalidOperationException("Empty lifecycle event body.");
+}
+
+/// <summary>The identity checks of the INT-02 producer cases, for instance and task events.</summary>
+internal static class LifecycleEventIdentities
+{
+    /// <summary>
+    /// Checks that each body matches the catalog; names the instance, family, definition, and version that its
+    /// instance row holds; for a task event, names the work item's own task, token, node, node execution,
+    /// multi-instance execution, and item index; and holds none of the <paramref name="absent"/> texts, which are
+    /// the payload values, credentials, keys, actors, and reasons of the case.
+    /// </summary>
+    public static async Task AssertAsync(
+        PostgresApiFixture fixture,
+        IEnumerable<CapturedLifecycleEvent> events,
+        params string[] absent)
+    {
+        await using var db = fixture.CreateDbContext();
+        foreach (var item in events)
+        {
+            LifecycleEventBodies.AssertMatchesCatalog(item);
+            using var document = JsonDocument.Parse(item.Body);
+            var root = document.RootElement;
+            var instance = await db.WorkflowInstances.AsNoTracking().SingleAsync(row => row.Id == item.InstanceId);
+            var definition = await db.WorkflowDefinitions.AsNoTracking()
+                .SingleAsync(row => row.Id == instance.WorkflowDefinitionId);
+            Assert.Equal(instance.Id, root.GetProperty("instanceId").GetInt64());
+            Assert.Equal(definition.WorkflowKey, root.GetProperty("workflowKey").GetString());
+            Assert.Equal(definition.WorkflowKey, item.WorkflowKey);
+            Assert.Equal(definition.Id, root.GetProperty("workflowDefinitionId").GetInt64());
+            Assert.Equal(definition.Version, root.GetProperty("workflowVersion").GetInt32());
+            if (item.SourceTable == "user_tasks")
+            {
+                var task = await db.UserTasks.AsNoTracking().SingleAsync(row => row.Id == item.SourceId);
+                var execution = await db.NodeExecutions.AsNoTracking()
+                    .Where(row => row.UserTaskId == task.Id)
+                    .Select(row => (long?)row.Id)
+                    .SingleOrDefaultAsync();
+                var data = root.GetProperty("data");
+                Assert.Equal(task.Id, data.GetProperty("userTaskId").GetInt64());
+                Assert.Equal(task.InstanceId, instance.Id);
+                Assert.Equal(task.TokenId, data.GetProperty("executionTokenId").GetInt64());
+                Assert.Equal(task.NodeId, data.GetProperty("nodeId").GetInt32());
+                Assert.Equal(task.NodeExternalId, data.GetProperty("nodeExternalId").GetString());
+                Assert.NotNull(execution);
+                Assert.Equal(execution, NullableInt64(data, "nodeExecutionId"));
+                Assert.Equal(task.MultiInstanceExecutionId, NullableInt64(data, "multiInstanceExecutionId"));
+                Assert.Equal(task.ItemIndex, (int?)NullableInt64(data, "itemIndex"));
+            }
+            else
+            {
+                Assert.Equal("workflow_instances", item.SourceTable);
+                Assert.Equal(instance.Id, item.SourceId);
+            }
+            foreach (var text in absent)
+            {
+                Assert.DoesNotContain(text, item.Body, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    private static long? NullableInt64(JsonElement data, string name) =>
+        data.GetProperty(name).ValueKind == JsonValueKind.Null ? null : data.GetProperty(name).GetInt64();
 }

@@ -16,6 +16,8 @@ virtual users:
 
 Beside them, `--broadcast` measures one [large broadcast](#large-broadcast):
 many waiting instances, one throw, and how fast the Worker delivers it.
+`--mi-commit` measures the [commits of one large multi-instance task](#multi-instance-commits),
+and `--webhook-backlog` [webhook delivery from a backlog](#delivery-from-a-backlog).
 
 It reports each kind's completed cases per second, the latency of every
 operation, how late each timer and signal arrived, and, with `--database`, how
@@ -350,8 +352,142 @@ queue and the archive at the end settles them. To measure the delivery rate,
 create the events quickly and let the queue drain: `--park-at manager --users 16
 --cases 3000 --webhooks 1 --stub 5099`. The `Stub` lines report deliveries per
 second over the delivery window, how long after its event each delivery arrived,
-and any repeated delivery or bad signature; the tool exits with `1` if any
-arrived, or if a REST job was called the wrong number of times.
+how long the stub took to answer (from a request's arrival to its response, at
+p50 and p95, beside the delay it was asked for), and any repeated delivery or bad
+signature; the tool exits with `1` if any arrived, or if a REST job was called the
+wrong number of times. `--webhook-concurrency <n>` sets the concurrency of the
+subscriptions the tool creates (default: the server's 4).
+
+### Delivery from a backlog
+
+In that run the purchase requests still use the processors while the first
+deliveries go out. `--webhook-backlog` measures delivery alone: the tool runs the
+cases against a Worker whose delivery is off, waits until fanout has created every
+delivery, prints `Backlog ready`, and waits for the first delivery. Restart that
+Worker with `--Webhooks:DeliveryEnabled true` then. The report covers the window
+from the first delivery to the last one the backlog held:
+
+- deliveries per second;
+- with `--database`, the transactions (from `pg_stat_database`) and statements
+  (from `pg_stat_statements`) of one delivery, also after subtracting the idle rate
+  that the tool samples for 30 seconds after the last delivery, which removes the
+  Worker's and the API's polling;
+- with `--pg-container`, `--worker-pid`, and `--other-pid`, the processor use over
+  the window (without the backlog, over the run and its drain);
+- with `--worker-metrics <url>`, the Worker's own count of sends in flight, read
+  from its `/metrics` once a second, and its mean send time;
+- the database sessions waiting on a lock, sampled once a second;
+- the window's start and end in the database's clock, for the phase report.
+
+PowerShell, with the API and Worker of the commands above, the Worker first
+started with `--Webhooks:DeliveryEnabled false`:
+
+```powershell
+$db = 'Host=127.0.0.1;Port=55447;Database=flowbit_load;Username=flowbit;Password=load-test-only'
+(Get-NetTCPConnection -LocalPort 8081 -State Listen).OwningProcess | Set-Content worker.pid
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --users 16 --cases 1700 --park-at manager --no-browse --webhooks 1 --webhook-backlog --stub 5099 --database $db --pg-container flowbit-load-pg --worker-pid-file worker.pid --worker-metrics http://127.0.0.1:8081
+```
+
+Bash:
+
+```bash
+db='Host=127.0.0.1;Port=55447;Database=flowbit_load;Username=flowbit;Password=load-test-only'
+ss -ltnp 'sport = :8081' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2 > worker.pid
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --users 16 --cases 1700 --park-at manager --no-browse --webhooks 1 --webhook-backlog --stub 5099 --database "$db" --pg-container flowbit-load-pg --worker-pid-file worker.pid --worker-metrics http://127.0.0.1:8081
+```
+
+When `Backlog ready` appears, stop the Worker and start it again with
+`--Webhooks:DeliveryEnabled true`. The restarted Worker has a new process id, so
+`--worker-pid` would name the old one: give `--worker-pid-file <path>` instead and
+write the running Worker's id into that file before the first delivery, for
+example `(Get-NetTCPConnection -LocalPort 8081 -State Listen).OwningProcess |
+Set-Content worker.pid` in PowerShell or `ss -ltnp 'sport = :8081' | grep -o
+'pid=[0-9]*' | cut -d= -f2 > worker.pid` in Bash; the tool reads the file at each
+reading. A parked purchase request makes three events, so 1,700 cases give each
+subscription about 5,000 deliveries.
+
+`sql/webhook-delivery-phases.sql` then says where the time of a delivery went,
+for each subscription and overall, from the attempts that began in the window:
+the time from the lease to the send intent (the key query and the prepare-send
+transaction), the HTTP time, the time from the send intent to finalize less the
+HTTP time, and how full the send slots were. It only reads. `CompletedAt` is the
+start of finalize, so the report holds none of finalize's own time and shows the
+slots emptier than they were; the mean time of the finalize statements is in
+`sql/top-statements.sql`, and `--ping <n> --database <conn>` times `n` round
+trips of `SELECT 1` from the machine the tool runs on, which is what a statement
+costs before PostgreSQL does any work. Pass the window from the backlog report and
+the Worker's `Webhooks:MaxConcurrentSends`:
+
+```powershell
+Get-Content ./Flowbit/tools/LifecycleLoadTest/sql/webhook-delivery-phases.sql | docker exec -i flowbit-load-pg psql -U flowbit -d flowbit_load -v from=2026-11-28T10:00:00.000Z -v to=2026-11-28T10:05:00.000Z -v sends=16
+```
+
+```bash
+docker exec -i flowbit-load-pg psql -U flowbit -d flowbit_load -v from=2026-11-28T10:00:00.000Z -v to=2026-11-28T10:05:00.000Z -v sends=16 < Flowbit/tools/LifecycleLoadTest/sql/webhook-delivery-phases.sql
+```
+
+## Multi-instance commits
+
+`--mi-commit <n>` measures the two large commits of one multi-instance user task
+with `n` children (at most 1,000, the default `Workflow.MultiInstance.MaxInstances`),
+and exits. The tool creates and publishes a family of its own: a start with a
+number `count`, a parallel multi-instance task with cardinality `count` and no
+roles, a completing flow, a flow that stops the round (`cancelRemainingInstances`),
+the engine-only default, and end events. The start request commits the fan-out:
+`instance.started` and `n` `task.created` events. The stop request on the
+multi-instance execution's flow route commits `n` `task.cancelled` events and
+`instance.completed`.
+
+Lifecycle capture is on, and the tool creates as many subscriptions as the largest
+setting of `--mi-subscriptions` (default `0,1,100`), all paused, and resumes as many
+as each setting needs. After each change it analyzes `webhook_subscriptions` and
+`webhook_subscription_revisions`: until autovacuum does, the planner still sees the
+earlier states, and with 100 subscriptions the capture triggers' subscription
+lookup can then cost 18 times as much
+([INT-02](../../../docs/enhancements/int-02-webhook-verification-follow-ups.md#performance-package-a-2026-11-27)).
+The settings are taken in turn, `--mi-warmups` times
+(default 2) and then `--mi-repeats` times (default 10), so drift spreads over all
+of them. No Worker may run: only the commits are measured. For each setting and
+commit the report gives the median and the longest request time, the events, the
+bytes of their bodies, the growth of `lifecycle_events` with its indexes, and the
+write-ahead log written in the commit's time. With `--mi-fanout` the tool adds one
+repetition at the largest setting and waits, up to 30 minutes, for a Worker whose
+delivery is off to fan out its events; start that Worker after the measured
+repetitions. It needs `--database` and `--stub` (its subscriptions point at the
+stub, which receives nothing). At the end it archives its subscriptions and turns
+capture off again if it was off. Use a disposable database and drop it afterwards.
+
+```powershell
+$db = 'Host=127.0.0.1;Port=55447;Database=flowbit_mi;Username=flowbit;Password=load-test-only'
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --mi-commit 1000 --stub 5099 --database $db
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --mi-commit 100 --stub 5099 --database $db
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --mi-commit 1000 --mi-subscriptions 100 --mi-warmups 0 --mi-repeats 1 --mi-fanout --stub 5099 --database $db
+```
+
+```bash
+db='Host=127.0.0.1;Port=55447;Database=flowbit_mi;Username=flowbit;Password=load-test-only'
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --mi-commit 1000 --stub 5099 --database "$db"
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --mi-commit 100 --stub 5099 --database "$db"
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --mi-commit 1000 --mi-subscriptions 100 --mi-warmups 0 --mi-repeats 1 --mi-fanout --stub 5099 --database "$db"
+```
+
+## A receiver for key-recovery rehearsals
+
+`--stub-only` runs the stub alone until Ctrl+C. Each `--stub-secret
+<index>=<secret>` gives the receiver `/hooks/<index>` a secret to verify with;
+repeat it for one index to hold a rotated subscription's current and previous
+secrets. Every minute the stub reports, for each receiver, its requests, distinct
+`webhook-id`s, repeats, the requests none of its secrets verified, and how many
+requests each secret verified. A request is valid when any of its receiver's
+secrets verifies it.
+
+```powershell
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --stub-only --stub 5099 --stub-secret 0=whsec_... --stub-secret 1=whsec_... --stub-secret 1=whsec_...
+```
+
+```bash
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --stub-only --stub 5099 --stub-secret 0=whsec_... --stub-secret 1=whsec_... --stub-secret 1=whsec_...
+```
 
 ## Several API and Worker processes
 
@@ -505,8 +641,11 @@ job already keeps busy cannot deliver faster with more.
 --broadcast <n>        Start n claims waiting for one signal, then throw it once (default: 0)
 --broadcast-versions <k> Publish the claims' family in k versions, one delivery job set each (default: 1)
 --broadcast-users <n>  Concurrent starts while the claims are set up (default: 16)
---pg-container <name>  PostgreSQL's Docker container, for its processor use during the broadcast
---worker-pid <pid[,pid]> Worker process ids, for their processor use during the broadcast
+--pg-container <name>  PostgreSQL's Docker container, for its processor use during the broadcast or
+                       the webhook delivery
+--worker-pid <pid[,pid]> Worker process ids, for their processor use during the broadcast or delivery
+--worker-pid-file <path> A file holding the Worker process ids, read at each reading, for a Worker
+                       restarted during the run
 --other-pid <pid[,pid]> Other processes to measure the same way, such as Docker Desktop's network backend
 --cases <n>            Cases of each kind to run (default: 500 when no --duration)
 --duration <seconds>   Stop starting new cases after this time; started cases finish
@@ -524,10 +663,25 @@ job already keeps busy cannot deliver faster with more.
                        give the API and Worker WorkflowContext:Config:exampleApiBaseUrl with it
 --stub-delay-ms <n>    How long the stub waits before it answers (default: 100)
 --stub-only            Only run the stub, reporting each minute, until Ctrl+C
+--stub-secret <i=s>    With --stub-only, a secret the receiver /hooks/<i> verifies with; repeat it,
+                       also for one receiver, and the report says which secret verified each request
 --webhooks <n>         Create n webhook subscriptions to the stub (at most 100), turn lifecycle
                        capture on, and afterwards archive them and restore capture
 --webhook-events <a,b> Subscribe to these event types only (default: every subscribable type)
+--webhook-concurrency <n> The subscriptions' concurrency, 1 to 16 (default: the server's, 4)
 --webhook-wait <s>     After the run, wait up to this long for deliveries to drain (default: 600; 0 skips)
+--webhook-backlog      Build the backlog first: run the cases against a Worker whose delivery is off,
+                       wait until fanout has created every delivery, then wait while the Worker is
+                       restarted with delivery on, and report the delivery window alone; needs --database
+--worker-metrics <url[,url]> Worker /metrics addresses to read once a second while deliveries arrive
+--mi-commit <n>        Only measure the commits of an n-child multi-instance task (at most 1,000), with
+                       no Worker running, and exit; needs --database and --stub
+--mi-subscriptions <a,b> Active subscriptions for each setting of --mi-commit (default: 0,1,100)
+--mi-repeats <n>       Measured repetitions of each setting (default: 10)
+--mi-warmups <n>       Repetitions of each setting before those (default: 2)
+--mi-fanout            After --mi-commit, one more repetition at the largest setting, timed until a
+                       Worker whose delivery is off has fanned out its events
+--ping <n>             Only time n round trips of SELECT 1 to --database on one connection, and exit
 --probe                Only time a fixed set of reads, one at a time, and exit
 --probe-repeat <n>     Timed repeats of each probe (default: 30)
 --check-copies <n>     After sql/copy-history.sql, compare n random copies with their originals

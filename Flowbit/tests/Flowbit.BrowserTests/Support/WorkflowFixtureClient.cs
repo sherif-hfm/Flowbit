@@ -63,6 +63,45 @@ public sealed class WorkflowFixtureClient : IAsyncDisposable
     public Task<WebhookEventCatalogDto> GetWebhookEventCatalogAsync() =>
         SendAsync<WebhookEventCatalogDto>(HttpMethod.Get, "/api/webhook-event-types");
 
+    public Task<WebhookSecretResultDto> CreateWebhookSubscriptionAsync(CreateWebhookSubscriptionRequest request) =>
+        SendAsync<WebhookSecretResultDto>(HttpMethod.Post, "/api/webhook-subscriptions", request);
+
+    /// <summary>The newest 100 subscriptions, archived ones included.</summary>
+    public Task<PagedResult<WebhookSubscriptionDto>> ListWebhookSubscriptionsAsync() =>
+        SendAsync<PagedResult<WebhookSubscriptionDto>>(HttpMethod.Get, "/api/webhook-subscriptions?page=1&pageSize=100");
+
+    public Task<WebhookSubscriptionDetailDto> GetWebhookSubscriptionAsync(Guid id) =>
+        SendAsync<WebhookSubscriptionDetailDto>(HttpMethod.Get, $"/api/webhook-subscriptions/{id:D}");
+
+    public Task<WebhookSubscriptionDto> UpdateWebhookSubscriptionAsync(Guid id, UpdateWebhookSubscriptionRequest request) =>
+        SendAsync<WebhookSubscriptionDto>(HttpMethod.Put, $"/api/webhook-subscriptions/{id:D}", request);
+
+    public Task<WebhookSubscriptionDto> ResumeWebhookSubscriptionAsync(Guid id, long expectedRevision) =>
+        SendAsync<WebhookSubscriptionDto>(HttpMethod.Post, $"/api/webhook-subscriptions/{id:D}/resume", new WebhookRevisionRequest(expectedRevision));
+
+    public Task<WebhookSubscriptionDto> PauseWebhookSubscriptionAsync(Guid id) =>
+        SendAsync<WebhookSubscriptionDto>(HttpMethod.Post, $"/api/webhook-subscriptions/{id:D}/pause");
+
+    public Task ArchiveWebhookSubscriptionAsync(Guid id, long expectedRevision) =>
+        SendAsync(HttpMethod.Post, $"/api/webhook-subscriptions/{id:D}/archive", new WebhookRevisionRequest(expectedRevision));
+
+    public Task<WebhookTestResultDto> SendWebhookTestAsync(Guid id) =>
+        SendAsync<WebhookTestResultDto>(HttpMethod.Post, $"/api/webhook-subscriptions/{id:D}/test");
+
+    /// <summary>One page of deliveries; <paramref name="query"/> is the route's query string without the leading '?'.</summary>
+    public Task<PagedResult<WebhookDeliveryDto>> ListWebhookDeliveriesAsync(string query) =>
+        SendAsync<PagedResult<WebhookDeliveryDto>>(HttpMethod.Get, "/api/webhook-deliveries?" + query);
+
+    public Task<WebhookDeliveryDetailDto> GetWebhookDeliveryAsync(Guid id) =>
+        SendAsync<WebhookDeliveryDetailDto>(HttpMethod.Get, $"/api/webhook-deliveries/{id:D}");
+
+    /// <summary>The number of open workflow incidents of one instance.</summary>
+    public async Task<long> CountOpenIncidentsAsync(long instanceId) =>
+        (await SendAsync<PagedResult<JsonElement>>(HttpMethod.Get, $"/api/incidents?instanceId={instanceId}&status=open&page=1&pageSize=50")).TotalCount;
+
+    public Task<PagedResult<WebhookDeliveryAttemptDto>> ListWebhookDeliveryAttemptsAsync(Guid id) =>
+        SendAsync<PagedResult<WebhookDeliveryAttemptDto>>(HttpMethod.Get, $"/api/webhook-deliveries/{id:D}/attempts?page=1&pageSize=50");
+
     public ValueTask DisposeAsync()
     {
         http.Dispose();

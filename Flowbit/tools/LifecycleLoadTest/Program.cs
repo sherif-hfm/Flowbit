@@ -63,12 +63,30 @@ catch (IOException ex)
 }
 
 await using var stubLifetime = stub;
+foreach (var (index, secret) in options.StubSecrets ?? [])
+{
+    try
+    {
+        stub!.RegisterSecret(index, secret);
+    }
+    catch (FormatException)
+    {
+        return Fail($"--stub-secret: the secret for /hooks/{index} is not a whsec_ value or base64.");
+    }
+}
 if (options.StubOnly)
-    return await RunStubOnlyAsync(stub!);
+{
+    stub!.ReportEachReceiver = true;
+    return await RunStubOnlyAsync(stub);
+}
 if (options.Probe)
     return await ProbeAsync();
 if (options.CheckCopies > 0)
     return await CheckCopiesAsync();
+if (options.MiCommit > 0)
+    return await RunMultiInstanceCommitsAsync(stub!);
+if (options.Ping > 0)
+    return await PingDatabaseAsync(options.Database!, options.Ping);
 
 PurchaseIds? purchase = null;
 TimerIds? timers = null;
@@ -576,7 +594,7 @@ async Task FollowBroadcastAsync(BroadcastRun run)
 {
     try
     {
-        run.ProcessorBefore = ProcessorUse.Read(options.PgContainer, options.WorkerPids, options.OtherPids);
+        run.ProcessorBefore = ReadProcessors();
         run.StatementsBefore = options.Database is { } db ? await StatementCounter.ReadAsync(db) : null;
         var watch = Stopwatch.StartNew();
         var thrown = await ThrowAsync(new
@@ -600,7 +618,7 @@ async Task FollowBroadcastAsync(BroadcastRun run)
             var status = current["status"]!.GetValue<string>();
             if (status != "delivering")
             {
-                run.ProcessorAfter = ProcessorUse.Read(options.PgContainer, options.WorkerPids, options.OtherPids);
+                run.ProcessorAfter = ReadProcessors();
                 run.StatementsAfter = options.Database is { } db2 ? await StatementCounter.ReadAsync(db2) : null;
                 run.Status = status;
                 run.Delivered = current["deliveredCount"]!.GetValue<int>();
@@ -623,6 +641,312 @@ async Task FollowBroadcastAsync(BroadcastRun run)
     {
         run.Problem = ex.Message;
     }
+}
+
+// ---------------------------------------------------------------- multi-instance commits
+
+// Measures the two large commits of one multi-instance task with n children: the start, which creates the n
+// work items, and a stop flow that cancels them all. Lifecycle capture is on, and the settings' numbers of
+// active subscriptions are taken in turn, so drift spreads over all of them. No Worker may run: only the commits
+// are measured, and the events stay where the capture triggers put them.
+async Task<int> RunMultiInstanceCommitsAsync(LoadStub receiver)
+{
+    var db = options.Database!;
+    var settings = options.MiSubscriptions!;
+    var count = options.MiCommit;
+    var key = $"lt-mi-commit-{options.Tag}";
+    var captureWasOn = false;
+    var subscriptions = new List<(Guid Id, long Revision, bool Active)>();
+    try
+    {
+        var definition = MultiInstanceCommitDefinition(key);
+        var created = await api.SendAsync("setup", HttpMethod.Post, "api/workflows", admin, new { definition, publish = true });
+        var workflowId = created!["id"]!.GetValue<long>();
+        captureWasOn = await SetCaptureAsync(true);
+        var catalog = await api.SendAsync("setup", HttpMethod.Get, "api/webhook-event-types", admin, null);
+        var types = catalog!["eventTypes"]!.AsArray()
+            .Where(t => t!["subscribable"]?.GetValue<bool>() == true)
+            .Select(t => t!["type"]!.GetValue<string>())
+            .ToArray();
+        for (var i = 0; i < settings.Max(); i++)
+        {
+            var subscription = await api.SendAsync("setup", HttpMethod.Post, "api/webhook-subscriptions", admin, new
+            {
+                name = $"lt-{options.Tag}-mi-{i}",
+                description = "Lifecycle load test multi-instance commit",
+                endpointUrl = $"{receiver.BaseAddress}/hooks/{i}",
+                eventTypes = types,
+                workflowKey = (string?)null,
+                maxConcurrency = (int?)null
+            });
+            // A new subscription starts paused.
+            subscriptions.Add((subscription!["subscription"]!["id"]!.GetValue<Guid>(), subscription["subscription"]!["revision"]!.GetValue<long>(), false));
+        }
+
+
+        Console.WriteLine("Flowbit lifecycle load test: multi-instance commits");
+        Console.WriteLine($"  {"API:",-28}{options.ApiBases[0]}");
+        Console.WriteLine($"  {"Commits:",-28}start with {count:N0} children, then a stop flow that cancels them ({key}, definition {workflowId})");
+        Console.WriteLine($"  {"Active subscriptions:",-28}{string.Join(", ", settings)} in turn; {options.MiWarmups} warm-up and {options.MiRepeats} measured repetitions each");
+        Console.WriteLine($"  {"Run tag:",-28}{options.Tag}");
+        Console.WriteLine();
+
+        var results = settings.Distinct().ToDictionary(s => s, _ => new List<MultiInstanceCommitSample>());
+        for (var round = 0; round < options.MiWarmups + options.MiRepeats; round++)
+        {
+            foreach (var setting in settings.Distinct())
+            {
+                await ActivateSubscriptionsAsync(db, subscriptions, setting);
+                var sample = await MeasureMultiInstanceCommitsAsync(db, workflowId, count);
+                if (round >= options.MiWarmups)
+                    results[setting].Add(sample);
+                Console.WriteLine($"  round {round + 1,2} ({(round < options.MiWarmups ? "warm-up" : "measured")}), {setting,3} subscriptions: " +
+                    $"start {sample.Start.Milliseconds,7:F0} ms, {sample.Start.Events:N0} events; stop {sample.Stop.Milliseconds,7:F0} ms, {sample.Stop.Events:N0} events");
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"  {"subscriptions",13} {"commit",-6} {"median ms",10} {"max ms",9} {"events",8} {"body KiB",9} {"table KiB",10} {"WAL KiB",9}");
+        foreach (var (setting, samples) in results)
+        {
+            foreach (var (name, pick) in new (string, Func<MultiInstanceCommitSample, CommitCost>)[] { ("start", s => s.Start), ("stop", s => s.Stop) })
+            {
+                var costs = samples.Select(pick).ToArray();
+                var times = costs.Select(c => c.Milliseconds).OrderBy(x => x).ToArray();
+                Console.WriteLine($"  {setting,13} {name,-6} {Percentile(times, .5),10:F0} {times[^1],9:F0} {costs.Average(c => c.Events),8:F0} " +
+                    $"{costs.Average(c => c.BodyBytes) / 1024,9:F0} {costs.Average(c => c.TableBytes) / 1024,10:F0} {costs.Average(c => c.WalBytes) / 1024,9:F0}");
+            }
+        }
+
+        Console.WriteLine("  (median of the measured repetitions; events, body, table, and WAL are means per commit. Table is the growth of");
+        Console.WriteLine("   lifecycle_events with its indexes, in whole pages; WAL is everything the database wrote in the commit's time.)");
+
+        if (options.MiFanout)
+            await MeasureMultiInstanceFanoutAsync(db, workflowId, count, subscriptions, settings.Max());
+        return 0;
+    }
+    catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or JsonException or NpgsqlException)
+    {
+        return Fail("--mi-commit: " + ex.Message);
+    }
+    finally
+    {
+        foreach (var (id, _, _) in subscriptions)
+        {
+            try
+            {
+                var current = await api.SendAsync("setup", HttpMethod.Get, $"api/webhook-subscriptions/{id}", admin, null);
+                await api.SendAsync("setup", HttpMethod.Post, $"api/webhook-subscriptions/{id}/archive", admin,
+                    new { expectedRevision = current!["subscription"]!["revision"]!.GetValue<long>() });
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException)
+            {
+                Console.Error.WriteLine($"Archiving subscription {id} failed: {ex.Message}");
+            }
+        }
+
+        if (!captureWasOn)
+            await SetCaptureAsync(false);
+    }
+}
+
+// Resumes the first n subscriptions and pauses the rest, changing only those whose state differs. After a change it
+// analyzes the subscription tables: until autovacuum does so, up to a minute or more later, the planner still sees
+// the states of the previous setting, and the capture triggers' subscription lookups cost several times as much
+// (measured on 2026-11-27). A deployment's subscriptions change state rarely, so analyzed statistics are its
+// steady state.
+async Task ActivateSubscriptionsAsync(string db, List<(Guid Id, long Revision, bool Active)> subscriptions, int active)
+{
+    var changedAny = false;
+    for (var i = 0; i < subscriptions.Count; i++)
+    {
+        var (id, revision, isActive) = subscriptions[i];
+        if (isActive == i < active)
+            continue;
+        var changed = i < active
+            ? await api.SendAsync("setup", HttpMethod.Post, $"api/webhook-subscriptions/{id}/resume", admin, new { expectedRevision = revision })
+            : await api.SendAsync("setup", HttpMethod.Post, $"api/webhook-subscriptions/{id}/pause", admin, null);
+        subscriptions[i] = (id, changed!["revision"]!.GetValue<long>(), i < active);
+        changedAny = true;
+    }
+
+    if (!changedAny)
+        return;
+    await using var connection = new NpgsqlConnection(db);
+    await connection.OpenAsync();
+    await using var analyze = new NpgsqlCommand(
+        "ANALYZE flowbit.webhook_subscriptions, flowbit.webhook_subscription_revisions", connection);
+    await analyze.ExecuteNonQueryAsync();
+}
+
+async Task<MultiInstanceCommitSample> MeasureMultiInstanceCommitsAsync(string db, long workflowId, int count)
+{
+    var actor = new Actor("lt-mi-reviewer", []);
+    var before = await CommitCounters.ReadAsync(db);
+    var watch = Stopwatch.StartNew();
+    var started = await api.SendAsync("mi.start", HttpMethod.Post, "api/instances", actor,
+        new { workflowId, startEventId = 1, variables = new { count } }, write: true);
+    var startMs = watch.Elapsed.TotalMilliseconds;
+    var instanceId = started!["id"]!.GetValue<long>();
+    var afterStart = await CommitCounters.ReadAsync(db);
+    var executionId = await MultiInstanceExecutionAsync(db, instanceId);
+    var startEvents = await InstanceEventsAsync(db, instanceId);
+
+    watch.Restart();
+    var stopped = await api.SendAsync("mi.stop", HttpMethod.Post, $"api/multi-instance-executions/{executionId}/flows/202", actor,
+        new { variables = new { } }, write: true);
+    var stopMs = watch.Elapsed.TotalMilliseconds;
+    var afterStop = await CommitCounters.ReadAsync(db);
+    var allEvents = await InstanceEventsAsync(db, instanceId);
+    if (!string.Equals(stopped?["instanceStatus"]?.ToString() ?? stopped?["status"]?.ToString(), "completed", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException($"the stop flow left instance {instanceId} '{stopped?["instanceStatus"] ?? stopped?["status"]}', not completed.");
+    return new MultiInstanceCommitSample(
+        new CommitCost(startMs, startEvents.Count, startEvents.Bytes, afterStart.TableBytes - before.TableBytes, afterStart.WalBytes - before.WalBytes),
+        new CommitCost(stopMs, allEvents.Count - startEvents.Count, allEvents.Bytes - startEvents.Bytes,
+            afterStop.TableBytes - afterStart.TableBytes, afterStop.WalBytes - afterStart.WalBytes));
+}
+
+// One more repetition with the most subscriptions, timed until a running Worker whose delivery is off has fanned
+// out every event of it; reports the deliveries created and how much the deliveries table grew.
+async Task MeasureMultiInstanceFanoutAsync(string db, long workflowId, int count, List<(Guid Id, long Revision, bool Active)> subscriptions, int active)
+{
+    await ActivateSubscriptionsAsync(db, subscriptions, active);
+    var deliveriesBefore = await RelationBytesAsync(db, "flowbit.webhook_deliveries");
+    var sample = await MeasureMultiInstanceCommitsAsync(db, workflowId, count);
+    var instanceId = await LastInstanceAsync(db, workflowId);
+    Console.WriteLine();
+    Console.WriteLine($"  Fanout of one repetition with {active} subscriptions ({sample.Start.Events + sample.Stop.Events:N0} events): waiting for a Worker to fan them out...");
+    var giveUp = DateTime.UtcNow.AddMinutes(30);
+    while (true)
+    {
+        await using var connection = new NpgsqlConnection(db);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT count(*) FILTER (WHERE "FanoutCompletedAt" IS NULL),
+                   extract(epoch FROM max("FanoutCompletedAt") - min("RecordedAt"))::float8,
+                   (SELECT count(*) FROM flowbit.webhook_deliveries d WHERE d."InstanceId" = @id)
+            FROM flowbit.lifecycle_events WHERE "InstanceId" = @id
+            """, connection);
+        command.Parameters.AddWithValue("id", instanceId);
+        await using var reader = await command.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        if (reader.GetInt64(0) == 0)
+        {
+            var seconds = reader.GetDouble(1);
+            var deliveries = reader.GetInt64(2);
+            await reader.CloseAsync();
+            var grown = await RelationBytesAsync(db, "flowbit.webhook_deliveries") - deliveriesBefore;
+            Console.WriteLine($"    {deliveries:N0} deliveries; the last event was fanned out {seconds:F1} s after the first was recorded " +
+                $"({deliveries / Math.Max(1e-9, seconds):F0} deliveries/s); webhook_deliveries grew {grown / 1048576.0:F1} MB " +
+                $"({(double)grown / Math.Max(1, deliveries):F0} bytes per delivery)");
+            return;
+        }
+
+        if (DateTime.UtcNow > giveUp)
+        {
+            Console.WriteLine($"    {reader.GetInt64(0):N0} events were still not fanned out after 30 minutes; is a Worker running?");
+            return;
+        }
+
+        await reader.CloseAsync();
+        await Task.Delay(1000);
+    }
+}
+
+static JsonNode MultiInstanceCommitDefinition(string key) => JsonNode.Parse(
+    $$"""
+    {
+      "id": "{{key}}",
+      "name": "Load test multi-instance commit {{key}}",
+      "initialEventId": 1,
+      "variables": [
+        { "id": 1, "name": "results", "dataType": "json", "isArray": false, "defaultValue": [] }
+      ],
+      "lanes": [],
+      "flowNodes": [
+        { "id": 1, "name": "Start", "type": "startEvent", "x": 40, "y": 60,
+          "variables": [ { "id": 11, "name": "count", "dataType": "number", "isArray": false, "required": true } ] },
+        { "id": 2, "name": "Review", "externalId": "MI_REVIEW", "type": "userTask", "x": 160, "y": 40,
+          "multiInstance": { "mode": "parallel", "source": "cardinality", "cardinalityExpression": "count",
+                             "completionEvaluation": "afterEach", "resultVariable": "results" } },
+        { "id": 3, "name": "Reviewed", "type": "endEvent", "x": 420, "y": 20 },
+        { "id": 4, "name": "Stopped", "type": "endEvent", "x": 420, "y": 120 },
+        { "id": 5, "name": "No result", "type": "endEvent", "x": 420, "y": 220 }
+      ],
+      "sequenceFlows": [
+        { "id": 101, "sourceRef": 1, "targetRef": 2 },
+        { "id": 201, "name": "Complete", "sourceRef": 2, "targetRef": 3,
+          "completionCondition": "CountFlow(201) >= 1", "completionPriority": 1 },
+        { "id": 202, "name": "Stop the round", "sourceRef": 2, "targetRef": 4, "cancelRemainingInstances": true },
+        { "id": 203, "name": "No result", "sourceRef": 2, "targetRef": 5, "isDefault": true, "isSelectable": false }
+      ]
+    }
+    """)!;
+
+// One open connection, n round trips of SELECT 1: what a statement costs before PostgreSQL does any work, here
+// including Docker Desktop's network path.
+static async Task<int> PingDatabaseAsync(string db, int count)
+{
+    await using var connection = new NpgsqlConnection(db);
+    await connection.OpenAsync();
+    await using var command = new NpgsqlCommand("SELECT 1", connection);
+    for (var i = 0; i < 20; i++)
+        await command.ExecuteScalarAsync();
+    var times = new double[count];
+    for (var i = 0; i < count; i++)
+    {
+        var watch = Stopwatch.StartNew();
+        await command.ExecuteScalarAsync();
+        times[i] = watch.Elapsed.TotalMilliseconds;
+    }
+
+    Array.Sort(times);
+    Console.WriteLine($"SELECT 1 round trip over {count:N0} calls: p50 {Percentile(times, .5):F3} ms, p95 {Percentile(times, .95):F3} ms, " +
+        $"mean {times.Average():F3} ms, max {times[^1]:F3} ms");
+    return 0;
+}
+
+static async Task<long> MultiInstanceExecutionAsync(string db, long instanceId)
+{
+    await using var connection = new NpgsqlConnection(db);
+    await connection.OpenAsync();
+    await using var command = new NpgsqlCommand(
+        """SELECT "Id" FROM flowbit.multi_instance_executions WHERE "InstanceId" = @id ORDER BY "Id" LIMIT 1""", connection);
+    command.Parameters.AddWithValue("id", instanceId);
+    return (long)(await command.ExecuteScalarAsync()
+        ?? throw new InvalidOperationException($"instance {instanceId} has no multi-instance execution."));
+}
+
+static async Task<long> LastInstanceAsync(string db, long workflowId)
+{
+    await using var connection = new NpgsqlConnection(db);
+    await connection.OpenAsync();
+    await using var command = new NpgsqlCommand(
+        """SELECT max("Id") FROM flowbit.workflow_instances WHERE "WorkflowDefinitionId" = @id""", connection);
+    command.Parameters.AddWithValue("id", workflowId);
+    return (long)(await command.ExecuteScalarAsync())!;
+}
+
+static async Task<(long Count, long Bytes)> InstanceEventsAsync(string db, long instanceId)
+{
+    await using var connection = new NpgsqlConnection(db);
+    await connection.OpenAsync();
+    await using var command = new NpgsqlCommand(
+        """SELECT count(*), coalesce(sum(octet_length("Body")), 0)::bigint FROM flowbit.lifecycle_events WHERE "InstanceId" = @id""", connection);
+    command.Parameters.AddWithValue("id", instanceId);
+    await using var reader = await command.ExecuteReaderAsync();
+    await reader.ReadAsync();
+    return (reader.GetInt64(0), reader.GetInt64(1));
+}
+
+static async Task<long> RelationBytesAsync(string db, string relation)
+{
+    await using var connection = new NpgsqlConnection(db);
+    await connection.OpenAsync();
+    await using var command = new NpgsqlCommand("SELECT pg_total_relation_size(@relation::regclass)", connection);
+    command.Parameters.AddWithValue("relation", relation);
+    return (long)(await command.ExecuteScalarAsync())!;
 }
 
 // ---------------------------------------------------------------- REST service tasks
@@ -679,7 +1003,7 @@ async Task<WebhookRun> StartWebhooksAsync(LoadStub receiver)
             endpointUrl = $"{receiver.BaseAddress}/hooks/{i}",
             eventTypes = types,
             workflowKey = (string?)null,
-            maxConcurrency = (int?)null
+            maxConcurrency = options.WebhookConcurrency
         });
         receiver.RegisterSecret(i, created!["secret"]!.GetValue<string>());
         var subscription = created["subscription"]!;
@@ -690,8 +1014,29 @@ async Task<WebhookRun> StartWebhooksAsync(LoadStub receiver)
             new { expectedRevision = subscription["revision"]!.GetValue<long>() });
     }
 
-    Console.WriteLine($"  Created and resumed {ids.Count} webhook subscriptions{(captureWasOn ? "" : "; turned lifecycle capture on for the run")}.");
-    return new WebhookRun(ids, captureWasOn, types.Length);
+    Console.WriteLine($"  Created and resumed {ids.Count} webhook subscriptions{(captureWasOn ? "" : "; turned lifecycle capture on for the run")}" +
+        $" with concurrency {options.WebhookConcurrency?.ToString(CultureInfo.InvariantCulture) ?? "4 (the default)"}.");
+    return new WebhookRun(ids, captureWasOn, types.Length)
+    {
+        ProcessorBefore = options.WebhookBacklog || !MeasuresProcessors() ? null : ReadProcessors()
+    };
+}
+
+bool MeasuresProcessors() => options.PgContainer is not null || options.WorkerPids is not null || options.WorkerPidFile is not null
+    || options.OtherPids is not null;
+
+// The Worker's process ids are read from --worker-pid-file at each reading when it is given, so a Worker restarted
+// during the run, as a backlog run does, is measured from its own start.
+ProcessorUse ReadProcessors()
+{
+    var workers = options.WorkerPids;
+    if (options.WorkerPidFile is { } file)
+    {
+        workers = [.. File.ReadAllText(file).Split([',', '\n', '\r', ' '], StringSplitOptions.RemoveEmptyEntries)
+            .Select(pid => int.Parse(pid, CultureInfo.InvariantCulture))];
+    }
+
+    return ProcessorUse.Read(options.PgContainer, workers, options.OtherPids);
 }
 
 // Turns Webhooks.CaptureEnabled on or off and returns whether it was on before.
@@ -727,8 +1072,15 @@ async Task<List<JsonNode>> ReadSubscriptionsAsync(WebhookRun run)
 // capture back as it was. Returns how long the queue took to drain and the deliveries that failed.
 async Task<(TimeSpan Drain, long Failed)> FinishWebhooksAsync(WebhookRun run, LoadStub receiver)
 {
-    var drain = Stopwatch.StartNew();
     var failed = 0L;
+    if (options.WebhookBacklog)
+    {
+        run.Backlog = await DeliverBacklogAsync(run, receiver, options.Database!);
+        if (run.Backlog.Problem is not null)
+            failed++;
+    }
+
+    var drain = Stopwatch.StartNew();
     if (options.WebhookWaitSeconds > 0)
     {
         Console.WriteLine();
@@ -762,6 +1114,8 @@ async Task<(TimeSpan Drain, long Failed)> FinishWebhooksAsync(WebhookRun run, Lo
     }
 
     drain.Stop();
+    if (run.ProcessorBefore is not null)
+        run.ProcessorAfter = ReadProcessors();
     foreach (var subscription in await ReadSubscriptionsAsync(run))
         await api.SendAsync("setup", HttpMethod.Post, $"api/webhook-subscriptions/{subscription["id"]}/archive", admin,
             new { expectedRevision = subscription["revision"]!.GetValue<long>() });
@@ -769,6 +1123,105 @@ async Task<(TimeSpan Drain, long Failed)> FinishWebhooksAsync(WebhookRun run, Lo
         await SetCaptureAsync(false);
     Console.WriteLine($"  Archived the {run.Subscriptions.Count} subscriptions{(run.CaptureWasOn ? "" : " and turned lifecycle capture off again")}.");
     return (drain.Elapsed, failed);
+}
+
+// The backlog was built against a Worker whose delivery is off. Once fanout has created every delivery, the
+// operator restarts that Worker with delivery on; the window runs from the first delivery to the arrival of the
+// last one, and 30 idle seconds after it give the rate of everything else that runs on the database.
+async Task<BacklogWindow> DeliverBacklogAsync(WebhookRun run, LoadStub receiver, string db)
+{
+    var giveUp = DateTime.UtcNow.AddSeconds(options.WebhookWaitSeconds);
+    Console.WriteLine();
+    Console.WriteLine("  Waiting for fanout to create every delivery...");
+    long pending = -1;
+    while (true)
+    {
+        if (receiver.HookCount > 0)
+            return new BacklogWindow { Problem = "deliveries arrived while the backlog was built; run the cases against a Worker whose delivery is off" };
+        if (await CountUnfannedEventsAsync(db) == 0)
+        {
+            var now = await CountOpenDeliveriesAsync(db, run.Subscriptions);
+            if (now == pending)
+                break;
+            pending = now;
+        }
+
+        if (DateTime.UtcNow > giveUp)
+            return new BacklogWindow { Problem = "fanout did not finish; is a Worker running?" };
+        await Task.Delay(2000);
+    }
+
+    var window = new BacklogWindow { Expected = pending };
+    Console.WriteLine($"  Backlog ready: {pending:N0} deliveries to {run.Subscriptions.Count} subscriptions.");
+    Console.WriteLine($"  Restart the Worker with --Webhooks:DeliveryEnabled true. Waiting up to {options.WebhookWaitSeconds} s for the first delivery...");
+    giveUp = DateTime.UtcNow.AddSeconds(options.WebhookWaitSeconds);
+    while (receiver.HookCount == 0)
+    {
+        if (DateTime.UtcNow > giveUp)
+        {
+            window.Problem = "no delivery arrived";
+            return window;
+        }
+
+        await Task.Delay(50);
+    }
+
+    window.Start = await DeliveryCounters.ReadAsync(db);
+    window.ProcessorStart = MeasuresProcessors() ? ReadProcessors() : null;
+    var firstHooks = receiver.HookCount;
+    using var stop = new CancellationTokenSource();
+    window.Metrics = options.WorkerMetrics is { } urls ? new WorkerMetricsSampler(http, urls) : null;
+    window.Sessions = new ActivitySampler(db);
+    var sampling = Task.WhenAll(window.Metrics?.RunAsync(stop.Token) ?? Task.CompletedTask, window.Sessions.RunAsync(stop.Token));
+
+    var watch = Stopwatch.StartNew();
+    var lastCount = receiver.HookCount;
+    var lastChange = watch.Elapsed;
+    var lastReport = TimeSpan.Zero;
+    while (receiver.HookCount < pending)
+    {
+        await Task.Delay(50);
+        var count = receiver.HookCount;
+        if (count != lastCount)
+        {
+            lastCount = count;
+            lastChange = watch.Elapsed;
+        }
+        else if (watch.Elapsed - lastChange > TimeSpan.FromSeconds(60))
+        {
+            window.Problem = $"deliveries stopped at {count:N0} of {pending:N0}";
+            break;
+        }
+
+        if (watch.Elapsed - lastReport >= TimeSpan.FromSeconds(15))
+        {
+            lastReport = watch.Elapsed;
+            Console.WriteLine($"  {watch.Elapsed.TotalSeconds,6:F0}s  {count:N0} of {pending:N0} delivered ({count / Math.Max(1, watch.Elapsed.TotalSeconds):F1}/s)");
+        }
+    }
+
+    window.End = await DeliveryCounters.ReadAsync(db);
+    window.ProcessorEnd = window.ProcessorStart is null ? null : ReadProcessors();
+    window.Delivered = receiver.HookCount - firstHooks;
+    await stop.CancelAsync();
+    await sampling;
+    Console.WriteLine("  Delivered; sampling 30 idle seconds...");
+    await Task.Delay(TimeSpan.FromSeconds(30));
+    window.Idle = await DeliveryCounters.ReadAsync(db);
+    return window;
+}
+
+static async Task<long> CountOpenDeliveriesAsync(string connectionString, List<Guid> subscriptions)
+{
+    await using var connection = new NpgsqlConnection(connectionString);
+    await connection.OpenAsync();
+    await using var command = new NpgsqlCommand(
+        """
+        SELECT count(*) FROM flowbit.webhook_deliveries
+        WHERE "SubscriptionId" = ANY(@ids) AND "State" IN ('pending', 'retryScheduled', 'delivering')
+        """, connection);
+    command.Parameters.AddWithValue("ids", subscriptions.ToArray());
+    return (long)(await command.ExecuteScalarAsync())!;
 }
 
 static async Task<long> CountUnfannedEventsAsync(string connectionString)
@@ -1131,7 +1584,12 @@ void PrintSummary()
         foreach (var line in stub.Report())
             Console.WriteLine("  " + line);
         if (webhooks is not null && options.WebhookWaitSeconds > 0)
-            Console.WriteLine($"  Webhook queue drained {webhookDrain.TotalSeconds:F0} s after the last case finished; deliveries failed or left outstanding: {webhookFailures:N0}");
+            Console.WriteLine($"  Webhook queue drained {webhookDrain.TotalSeconds:F0} s after {(options.WebhookBacklog ? "the backlog's delivery window" : "the last case finished")}; " +
+                $"deliveries failed or left outstanding: {webhookFailures:N0}");
+        if (webhooks?.ProcessorBefore is { } runStart && webhooks.ProcessorAfter is { } runEnd)
+            Console.WriteLine($"  Processor use over the run and its drain: {DescribeProcessors(runStart, runEnd)}");
+        if (webhooks?.Backlog is { } window)
+            PrintBacklogWindow(window);
     }
 
     if (jobs is { Count: > 0 })
@@ -1191,36 +1649,7 @@ void PrintBroadcast(BroadcastRun run)
         Console.WriteLine($"    {run.Status} {deliverySeconds:F1} s after the throw (server clock): {run.Waits / deliverySeconds:F2} deliveries/s; " +
             $"delivered {run.Delivered:N0}, skipped {run.Skipped:N0}, failed {run.Failed:N0}");
     if (run.ProcessorBefore is { } a && run.ProcessorAfter is { } b)
-    {
-        var wall = (b.Wall - a.Wall).TotalSeconds;
-        var busy = (b.MachineBusy - a.MachineBusy) / Math.Max(1e-9, b.MachineTotal - a.MachineTotal) * Environment.ProcessorCount;
-        var parts = new List<string> { $"machine {busy:F2} of {Environment.ProcessorCount} processors busy" };
-        var known = 0.0;
-        if (a.Postgres is { } pg0 && b.Postgres is { } pg1)
-        {
-            var pg = (pg1 - pg0).TotalSeconds / wall;
-            known += pg;
-            parts.Add($"PostgreSQL {pg:F2}");
-        }
-
-        if (a.Workers is { } w0 && b.Workers is { } w1)
-        {
-            var worker = (w1 - w0).TotalSeconds / wall;
-            known += worker;
-            parts.Add($"Worker {worker:F2}");
-        }
-
-        if (a.Others is { } o0 && b.Others is { } o1)
-        {
-            var other = (o1 - o0).TotalSeconds / wall;
-            known += other;
-            parts.Add($"--other-pid processes {other:F2}");
-        }
-
-        if (known > 0)
-            parts.Add($"the rest {Math.Max(0, busy - known):F2}");
-        Console.WriteLine($"    processor use over the delivery: {string.Join(", ", parts)}");
-    }
+        Console.WriteLine($"    processor use over the delivery: {DescribeProcessors(a, b)}");
 
     if (run.StatementsBefore is { } s0 && run.StatementsAfter is { } s1 && run.Waits > 0)
         Console.WriteLine($"    statements: {s1 - s0:N0} in the database during the delivery, {(double)(s1 - s0) / run.Waits:F1} per delivery (pg_stat_statements; includes other clients)");
@@ -1231,6 +1660,75 @@ void PrintBroadcast(BroadcastRun run)
             Console.WriteLine($"      job {job.Id} definition {job.WorkflowDefinitionId} {job.Phase,-12} {job.Status,-10} attempts {job.Attempts}  " +
                 $"started {Seconds(job.StartDelay)} s after due, ran {Seconds(job.RunSeconds)} s");
     }
+}
+
+// Processors kept busy between two readings: the machine's, and those of each measured process.
+static string DescribeProcessors(ProcessorUse a, ProcessorUse b)
+{
+    var wall = (b.Wall - a.Wall).TotalSeconds;
+    var busy = (b.MachineBusy - a.MachineBusy) / Math.Max(1e-9, b.MachineTotal - a.MachineTotal) * Environment.ProcessorCount;
+    var parts = new List<string> { $"machine {busy:F2} of {Environment.ProcessorCount} processors busy" };
+    var known = 0.0;
+    if (a.Postgres is { } pg0 && b.Postgres is { } pg1)
+    {
+        var pg = (pg1 - pg0).TotalSeconds / wall;
+        known += pg;
+        parts.Add($"PostgreSQL {pg:F2}");
+    }
+
+    if (a.Workers is { } w0 && b.Workers is { } w1)
+    {
+        var worker = (w1 - w0).TotalSeconds / wall;
+        known += worker;
+        parts.Add($"Worker {worker:F2}");
+    }
+
+    if (a.Others is { } o0 && b.Others is { } o1)
+    {
+        var other = (o1 - o0).TotalSeconds / wall;
+        known += other;
+        parts.Add($"--other-pid processes {other:F2}");
+    }
+
+    if (known > 0)
+        parts.Add($"the rest {Math.Max(0, busy - known):F2}");
+    return string.Join(", ", parts);
+}
+
+static void PrintBacklogWindow(BacklogWindow window)
+{
+    Console.WriteLine($"  Backlog of {window.Expected:N0} deliveries" + (window.Problem is null ? "" : $"; PROBLEM: {window.Problem}"));
+    if (window.Start is not { } start || window.End is not { } end)
+        return;
+    var seconds = (end.LocalTime - start.LocalTime).TotalSeconds;
+    var delivered = Math.Max(1, window.Delivered);
+    Console.WriteLine($"    delivery window {seconds:F1} s (database clock {start.DatabaseTime:yyyy-MM-dd'T'HH:mm:ss.fff'Z'} to {end.DatabaseTime:yyyy-MM-dd'T'HH:mm:ss.fff'Z'}): " +
+        $"{window.Delivered:N0} deliveries after the first, {window.Delivered / Math.Max(1e-9, seconds):F1}/s");
+    if (window.Idle is { } idle)
+    {
+        var idleSeconds = Math.Max(1e-9, (idle.LocalTime - end.LocalTime).TotalSeconds);
+        var transactions = end.Transactions - start.Transactions;
+        var idleTransactions = (idle.Transactions - end.Transactions) / idleSeconds * seconds;
+        Console.WriteLine($"    transactions per delivery: {(double)transactions / delivered:F2}, or {(transactions - idleTransactions) / delivered:F2} " +
+            $"without the idle rate of {(idle.Transactions - end.Transactions) / idleSeconds:F1}/s measured over the next {idleSeconds:F0} s");
+        if (start.Statements is { } s0 && end.Statements is { } s1 && idle.Statements is { } s2)
+        {
+            var idleStatements = (s2 - s1) / idleSeconds * seconds;
+            Console.WriteLine($"    statements per delivery: {(double)(s1 - s0) / delivered:F2}, or {(s1 - s0 - idleStatements) / delivered:F2} " +
+                $"without the idle rate of {(s2 - s1) / idleSeconds:F1}/s (pg_stat_statements)");
+        }
+    }
+
+    if (window.ProcessorStart is { } a && window.ProcessorEnd is { } b)
+        Console.WriteLine($"    processor use over the window: {DescribeProcessors(a, b)}");
+    if (window.Metrics is { } metrics)
+        Console.WriteLine(metrics.Problem is not null
+            ? $"    Worker metrics: {metrics.Problem}"
+            : $"    Worker metrics over {metrics.Samples} s: sends in flight mean {metrics.MeanInFlight:F2}, most {metrics.MaxInFlight:F0}; " +
+              $"{metrics.Sends:N0} sends, mean send time {(metrics.MeanSendMilliseconds is { } ms ? ms.ToString("F1", CultureInfo.InvariantCulture) + " ms" : "-")}");
+    if (window.Sessions is { Samples: > 0 } sessions)
+        Console.WriteLine($"    sessions sampled each second: waiting on a lock avg {sessions.Average(0):F2}, max {sessions.Max(0)}; " +
+            $"running a statement avg {sessions.Average(2):F2}, max {sessions.Max(2)}; idle in a transaction avg {sessions.Average(1):F2}");
 }
 
 static string Seconds(double? value) => value is { } v ? v.ToString("F2", CultureInfo.InvariantCulture) : "-";
@@ -1277,7 +1775,139 @@ static class DelayKinds
     public static readonly string[] Order = [TimerWait, Deadline, ApiThrow, EndEvent, Start, RestJob, RestRetried];
 }
 
-sealed record WebhookRun(List<Guid> Subscriptions, bool CaptureWasOn, int EventTypes);
+sealed record WebhookRun(List<Guid> Subscriptions, bool CaptureWasOn, int EventTypes)
+{
+    /// <summary>Processor readings over the run and its drain, when the backlog is not built first.</summary>
+    public ProcessorUse? ProcessorBefore { get; init; }
+    public ProcessorUse? ProcessorAfter { get; set; }
+
+    /// <summary>The measured delivery window of --webhook-backlog.</summary>
+    public BacklogWindow? Backlog { get; set; }
+}
+
+/// <summary>
+/// What one delivery window cost: from the stub's first delivery to the arrival of the last one the backlog
+/// held, then 30 idle seconds whose rate is subtracted, so the Worker's and the API's polling is left out.
+/// </summary>
+sealed class BacklogWindow
+{
+    public long Expected { get; init; }
+    public long Delivered { get; set; }
+    public DeliveryCounters? Start { get; set; }
+    public DeliveryCounters? End { get; set; }
+    public DeliveryCounters? Idle { get; set; }
+    public ProcessorUse? ProcessorStart { get; set; }
+    public ProcessorUse? ProcessorEnd { get; set; }
+    public WorkerMetricsSampler? Metrics { get; set; }
+    public ActivitySampler? Sessions { get; set; }
+    public string? Problem { get; set; }
+}
+
+sealed record CommitCost(double Milliseconds, long Events, long BodyBytes, long TableBytes, long WalBytes);
+
+sealed record MultiInstanceCommitSample(CommitCost Start, CommitCost Stop);
+
+/// <summary>The size of lifecycle_events with its indexes, and the write-ahead log position.</summary>
+sealed record CommitCounters(long TableBytes, long WalBytes)
+{
+    public static async Task<CommitCounters> ReadAsync(string connectionString)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT pg_total_relation_size('flowbit.lifecycle_events'::regclass),
+                   pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::bigint
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        return new CommitCounters(reader.GetInt64(0), reader.GetInt64(1));
+    }
+}
+
+/// <summary>
+/// Committed and rolled-back transactions of this database, from pg_stat_database; statements, from
+/// pg_stat_statements when it is installed; and the database's clock. Backends flush their transaction counts
+/// about once a second, so a reading can miss the last second's transactions.
+/// </summary>
+sealed record DeliveryCounters(long Transactions, long? Statements, DateTime DatabaseTime, DateTime LocalTime)
+{
+    public static async Task<DeliveryCounters> ReadAsync(string connectionString)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT d.xact_commit + d.xact_rollback, clock_timestamp()
+            FROM pg_stat_database d WHERE d.datname = current_database()
+            """, connection);
+        await using (var reader = await command.ExecuteReaderAsync())
+        {
+            await reader.ReadAsync();
+            var transactions = reader.GetInt64(0);
+            var time = reader.GetDateTime(1);
+            await reader.CloseAsync();
+            return new DeliveryCounters(transactions, await StatementCounter.ReadAsync(connectionString), time, DateTime.UtcNow);
+        }
+    }
+}
+
+/// <summary>
+/// Reads the Workers' /metrics once a second: the sends in flight, and the send-time summary, whose difference
+/// over the window gives the mean time of a send as the Worker measured it.
+/// </summary>
+sealed class WorkerMetricsSampler(HttpClient http, string[] urls)
+{
+    private readonly List<double> _inFlight = [];
+    private (double Count, double Sum)? _first;
+    private (double Count, double Sum)? _last;
+
+    public string? Problem { get; private set; }
+    public int Samples => _inFlight.Count;
+    public double MeanInFlight => _inFlight.Count == 0 ? 0 : _inFlight.Average();
+    public double MaxInFlight => _inFlight.Count == 0 ? 0 : _inFlight.Max();
+    public double? MeanSendMilliseconds =>
+        _first is { } a && _last is { } b && b.Count > a.Count ? (b.Sum - a.Sum) / (b.Count - a.Count) * 1000 : null;
+    public double Sends => _first is { } a && _last is { } b ? b.Count - a.Count : 0;
+
+    public async Task RunAsync(CancellationToken stop)
+    {
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                double inFlight = 0, count = 0, sum = 0;
+                foreach (var url in urls)
+                {
+                    var text = await http.GetStringAsync(url.EndsWith("/metrics", StringComparison.Ordinal) ? url : url.TrimEnd('/') + "/metrics", stop);
+                    inFlight += Read(text, "flowbit_webhooks_sends_in_flight");
+                    count += Read(text, "flowbit_webhooks_send_duration_seconds_count");
+                    sum += Read(text, "flowbit_webhooks_send_duration_seconds_sum");
+                }
+
+                _inFlight.Add(inFlight);
+                _first ??= (count, sum);
+                _last = (count, sum);
+                await Task.Delay(1000, stop);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (HttpRequestException ex)
+        {
+            Problem = "--worker-metrics: " + ex.Message;
+        }
+    }
+
+    private static double Read(string text, string name)
+    {
+        foreach (var line in text.Split('\n'))
+            if (line.StartsWith(name + " ", StringComparison.Ordinal))
+                return double.Parse(line[(name.Length + 1)..].Trim(), CultureInfo.InvariantCulture);
+        return 0;
+    }
+}
 
 /// <summary>A published definition's node and flow ids, looked up by external id.</summary>
 sealed class Family
@@ -1814,6 +2444,7 @@ sealed record Options(
     int BroadcastUsers = 16,
     string? PgContainer = null,
     int[]? WorkerPids = null,
+    string? WorkerPidFile = null,
     int[]? OtherPids = null,
     int PollMilliseconds = 1000,
     int RampSeconds = 10,
@@ -1825,9 +2456,19 @@ sealed record Options(
     int Webhooks = 0,
     string[]? WebhookEvents = null,
     int WebhookWaitSeconds = 600,
+    int? WebhookConcurrency = null,
+    bool WebhookBacklog = false,
+    string[]? WorkerMetrics = null,
+    int MiCommit = 0,
+    int[]? MiSubscriptions = null,
+    int MiRepeats = 10,
+    int MiWarmups = 2,
+    bool MiFanout = false,
+    int Ping = 0,
     int? StubPort = null,
     bool StubOnly = false,
     int StubDelayMilliseconds = 100,
+    (int Index, string Secret)[]? StubSecrets = null,
     bool Probe = false,
     int ProbeRepeat = 30,
     int CheckCopies = 0,
@@ -1863,6 +2504,7 @@ sealed record Options(
                 {
                     WorkerPids = List(args[++i], "--worker-pid").Select(pid => Number(pid, "--worker-pid", 1)).ToArray()
                 },
+                "--worker-pid-file" => options with { WorkerPidFile = args[++i] },
                 "--other-pid" => options with
                 {
                     OtherPids = List(args[++i], "--other-pid").Select(pid => Number(pid, "--other-pid", 1)).ToArray()
@@ -1878,9 +2520,26 @@ sealed record Options(
                 "--webhooks" => options with { Webhooks = Math.Min(100, Number(args[++i], "--webhooks", 0)) },
                 "--webhook-events" => options with { WebhookEvents = List(args[++i], "--webhook-events") },
                 "--webhook-wait" => options with { WebhookWaitSeconds = Number(args[++i], "--webhook-wait", 0) },
+                "--webhook-concurrency" => options with
+                {
+                    WebhookConcurrency = Math.Min(16, Number(args[++i], "--webhook-concurrency", 1))
+                },
+                "--webhook-backlog" => options with { WebhookBacklog = true },
+                "--worker-metrics" => options with { WorkerMetrics = List(args[++i], "--worker-metrics") },
+                "--mi-commit" => options with { MiCommit = Math.Min(1000, Number(args[++i], "--mi-commit", 1)) },
+                "--mi-subscriptions" => options with
+                {
+                    MiSubscriptions = List(args[++i], "--mi-subscriptions")
+                        .Select(count => Math.Min(100, Number(count, "--mi-subscriptions", 0))).ToArray()
+                },
+                "--mi-repeats" => options with { MiRepeats = Number(args[++i], "--mi-repeats", 1) },
+                "--mi-warmups" => options with { MiWarmups = Number(args[++i], "--mi-warmups", 0) },
+                "--mi-fanout" => options with { MiFanout = true },
+                "--ping" => options with { Ping = Number(args[++i], "--ping", 1) },
                 "--stub" => options with { StubPort = Number(args[++i], "--stub", 1) },
                 "--stub-only" => options with { StubOnly = true },
                 "--stub-delay-ms" => options with { StubDelayMilliseconds = Number(args[++i], "--stub-delay-ms", 0) },
+                "--stub-secret" => options with { StubSecrets = [.. options.StubSecrets ?? [], StubSecret(args[++i])] },
                 "--probe" => options with { Probe = true },
                 "--probe-repeat" => options with { ProbeRepeat = Number(args[++i], "--probe-repeat", 1) },
                 "--check-copies" => options with { CheckCopies = Number(args[++i], "--check-copies", 1) },
@@ -1898,13 +2557,27 @@ sealed record Options(
             return options;
         if (options.StubOnly && options.StubPort is null)
             throw new ArgumentException("--stub-only needs --stub <port>.");
+        if (options.StubSecrets is not null && !options.StubOnly)
+            throw new ArgumentException("--stub-secret is for --stub-only; --webhooks registers the secrets it creates.");
         if ((options.RestUsers > 0 || options.Webhooks > 0) && options.StubPort is null)
             throw new ArgumentException("--rest-users and --webhooks need --stub <port>: the port the API and Worker were told to call.");
         if (options.CheckCopies > 0 && options.Database is null)
             throw new ArgumentException("--check-copies needs --database.");
+        if (options.WebhookBacklog && (options.Webhooks == 0 || options.Database is null || options.WebhookWaitSeconds == 0))
+            throw new ArgumentException("--webhook-backlog needs --webhooks, --database, and a --webhook-wait above zero.");
+        if (options.Ping > 0)
+            return options.Database is null ? throw new ArgumentException("--ping needs --database.") : options;
+        if (options.MiCommit > 0)
+        {
+            if (options.Database is null)
+                throw new ArgumentException("--mi-commit needs --database: it reads the events and the write-ahead log each commit adds.");
+            if (options.StubPort is null)
+                throw new ArgumentException("--mi-commit needs --stub <port>: its subscriptions point at the stub.");
+            return options with { MiSubscriptions = options.MiSubscriptions ?? [0, 1, 100] };
+        }
         if (!options.StubOnly && !options.Probe && options.CheckCopies == 0
             && options.PurchaseUsers + options.TimerUsers + options.SignalUsers + options.RestUsers + options.Broadcast == 0)
-            throw new ArgumentException("Give at least one of --users, --timer-users, --signal-users, --rest-users, and --broadcast a value above zero.");
+            throw new ArgumentException("Give at least one of --users, --timer-users, --signal-users, --rest-users, --broadcast, and --mi-commit a value above zero.");
         return options.Cases == int.MaxValue && options.DurationSeconds == 0
             ? options with { Cases = 500 }
             : options;
@@ -1931,6 +2604,15 @@ sealed record Options(
     {
         var items = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         return items.Length > 0 ? items : throw new ArgumentException($"{name} needs at least one value.");
+    }
+
+    // <index>=<secret>; a base64 secret can end in '=', so only the first one separates.
+    private static (int Index, string Secret) StubSecret(string value)
+    {
+        var separator = value.IndexOf('=');
+        if (separator <= 0 || separator == value.Length - 1)
+            throw new ArgumentException("--stub-secret takes <index>=<secret>, such as 0=whsec_...");
+        return (Number(value[..separator], "--stub-secret", 0), value[(separator + 1)..]);
     }
 
     public static void PrintHelp() => Console.WriteLine(
@@ -1965,8 +2647,11 @@ sealed record Options(
           --broadcast <n>        Start n claims waiting for one signal, then throw it once (default: 0)
           --broadcast-versions <k> Publish the claims' family in k versions, one delivery job set each (default: 1)
           --broadcast-users <n>  Concurrent starts while the claims are set up (default: 16)
-          --pg-container <name>  PostgreSQL's Docker container, for its processor use during the broadcast
-          --worker-pid <pid[,pid]> Worker process ids, for their processor use during the broadcast
+          --pg-container <name>  PostgreSQL's Docker container, for its processor use during the broadcast or
+                                 the webhook delivery
+          --worker-pid <pid[,pid]> Worker process ids, for their processor use during the broadcast or delivery
+          --worker-pid-file <path> A file holding the Worker process ids, read at each reading, for a Worker
+                                 restarted during the run
           --other-pid <pid[,pid]> Other processes to measure the same way, such as Docker Desktop's network backend
           --cases <n>            Cases of each kind to run (default: 500 when no --duration)
           --duration <seconds>   Stop starting new cases after this time; started cases finish
@@ -1984,10 +2669,25 @@ sealed record Options(
                                  give the API and Worker WorkflowContext:Config:exampleApiBaseUrl with it
           --stub-delay-ms <n>    How long the stub waits before it answers (default: 100)
           --stub-only            Only run the stub, reporting each minute, until Ctrl+C
+          --stub-secret <i=s>    With --stub-only, a secret the receiver /hooks/<i> verifies with; repeat it,
+                                 also for one receiver, and the report says which secret verified each request
           --webhooks <n>         Create n webhook subscriptions to the stub (at most 100), turn lifecycle
                                  capture on, and afterwards archive them and restore capture
           --webhook-events <a,b> Subscribe to these event types only (default: every subscribable type)
+          --webhook-concurrency <n> The subscriptions' concurrency, 1 to 16 (default: the server's, 4)
           --webhook-wait <s>     After the run, wait up to this long for deliveries to drain (default: 600; 0 skips)
+          --webhook-backlog      Build the backlog first: run the cases against a Worker whose delivery is off,
+                                 wait until fanout has created every delivery, then wait while the Worker is
+                                 restarted with delivery on, and report the delivery window alone; needs --database
+          --worker-metrics <url[,url]> Worker /metrics addresses to read once a second while deliveries arrive
+          --mi-commit <n>        Only measure the commits of an n-child multi-instance task (at most 1,000), with
+                                 no Worker running, and exit; needs --database and --stub
+          --mi-subscriptions <a,b> Active subscriptions for each setting of --mi-commit (default: 0,1,100)
+          --mi-repeats <n>       Measured repetitions of each setting (default: 10)
+          --mi-warmups <n>       Repetitions of each setting before those (default: 2)
+          --mi-fanout            After --mi-commit, one more repetition at the largest setting, timed until a
+                                 Worker whose delivery is off has fanned out its events
+          --ping <n>             Only time n round trips of SELECT 1 to --database on one connection, and exit
           --probe                Only time a fixed set of reads, one at a time, and exit
           --probe-repeat <n>     Timed repeats of each probe (default: 30)
           --check-copies <n>     After sql/copy-history.sql, compare n random copies with their originals

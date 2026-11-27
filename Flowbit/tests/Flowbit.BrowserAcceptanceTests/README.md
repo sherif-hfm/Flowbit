@@ -40,7 +40,9 @@ starts, and
 service, script and call bodies (TASK-05).
 Use `--filter FullyQualifiedName~InstanceDiagramHistoryAcceptanceTests` for
 UI-14's durable, delayed-response, keyboard-paging, reactivation, missing-instance,
-API-failure recovery, and expired-token retry scenarios.
+API-failure recovery, and expired-token retry scenarios. Use
+`--filter FullyQualifiedName~WebhookAcceptanceTests` for the lifecycle webhook
+scenarios W1 to W10 (INT-02), which run on a stack of their own.
 
 Run final regressions separately:
 
@@ -82,10 +84,58 @@ graphs, database rows, clocks, or real API responses to force an outcome.
 
 `BrowserAcceptanceOptions.HostSettings` adds test-owned host configuration
 (`Section__Key` environment names) to API and Worker; it cannot replace a value the
-fixture already sets. No collection needs it at present. The
+fixture already sets. Only the webhook collection uses it. The
 `automatic-multi-instance-worker-stack` collection (`AutomaticMultiInstanceAcceptanceFixture`)
 runs the automatic multi-instance scenarios on a stack of its own, with default host
 configuration, so their Worker load and held responses never reach other collections.
+
+A stack may own several Workers. `StartWorkerAsync` and `StopWorkerAsync` keep
+the one default Worker the other collections use. `StartAdditionalWorkerAsync`
+starts another, with optional `Section__Key` settings of its own that cannot
+replace a value the fixture owns, and returns a handle with its name, its health
+and metrics address, `StopAsync`, and `KillAsync`. The fixture tracks every
+Worker it started: teardown stops them all, `manifest.json` and `setup.log` name
+them, and the database cannot be stopped while any runs. `StopAsync` kills the
+process tree on Windows and sends `SIGTERM` elsewhere, which lets a Worker drain;
+`KillAsync` ends the tree at once on every operating system, as a crash would,
+leaving the Worker's leases to expire. A smoke stack refuses every Worker.
+
+The `webhook-worker-stack` collection (`WebhookAcceptanceFixture`) runs the
+lifecycle webhook scenarios. It makes a self-signed PKCS#12 certificate with a
+random password in a temporary folder, deleted when the stack is disposed, and
+gives API and Worker the key-ring certificate, `Webhooks__Network__AllowLoopbackHttp`
+(the hosts run in Development), and `Webhooks__DeliveryEnabled`. The manifest
+records host settings with passwords and secrets redacted. Its receiver,
+`WebhookReceiverService`, is started first and listens only on an ephemeral
+loopback port, ignoring ambient host configuration, with one address for each
+named endpoint, `/hooks/{name}`. It does what the
+[developer guide](../../../docs/developer-guide.md#verify-a-request) asks of a
+receiver: it verifies the raw bytes with every secret the endpoint accepts,
+refuses a timestamp more than five minutes off, checks that the body's `eventId`
+equals `webhook-id`, and deduplicates by `webhook-id` before its side effect, a
+counter for each endpoint. For each request it keeps the arrival time, the three
+Standard Webhooks headers, the raw body and its SHA-256, and which secrets
+verified it, and for each endpoint the most requests it had in flight. A scenario
+can script an endpoint: a status for each call in turn, a `Retry-After` value, a
+delay, or a gate that holds the next response until it is released. A held
+request is recorded and accepted before it is held. Scripting chooses only the
+receiver's own answers; it never changes Flowbit's requests, responses, or rows,
+and cleanup releases every gate.
+
+Each webhook scenario has its own workflow family, endpoints, and subscriptions,
+archives its subscriptions in cleanup, and sets the shared capture switch it needs
+through the API before it begins. Setup goes through authenticated HTTP or the
+pages; results are read through the API, the pages, the receiver's record, and
+each Worker's `/metrics`. Screenshots of the one-time secret mask it. A bounded
+run cannot reach three behaviors, which `WebhookDispatchTests` covers on
+PostgreSQL: the automatic pause after 72 hours of failing probes, a delivery that
+uses up its twelve attempts or its 72-hour deadline, and retention's deletion,
+whose shortest period is one day. The scenarios with several Workers keep the
+default 60-second lease, so W9 and W10 each wait about a minute and a half for
+lease recovery. W8 to W10 each keep, beside their screenshots, the receiver's
+record (`<scenario>-receiver.tsv`), every Worker's log, and
+`<scenario>-metrics.txt`: the values the scenario read and the webhook series of
+each Worker that still runs.
 
 The proxy receives the UI's server-side HTTP calls, forwards real request and
 response content unchanged, and can hold one matching response for a bounded
@@ -137,7 +187,7 @@ and timestamps. Native save dialogs and visual review remain manual gates.
 | A6 | Real cancelled batch with null completion, continued polling, Worker lease recovery, preserved completed work, no duplicate committed actions, terminal polling cessation. |
 | A7 | Identity replacement and clearing hide restricted data; permission-denied and cleared-identity captures; authorized deep-link recovery. |
 | A8, three viewports | Held genuine history/items responses reveal loading branches; release restores the exact real instance row/link and pager; one history and one items request, with no duplicate request after recovery. |
-| Harness, five cases | Smoke rejects Worker activation; proxy transport/gating preserves real content; cleanup releases/disarms gates; ambient endpoint configuration is ignored; an inherited automatic multi-instance switch is stripped from hosted processes. |
+| Harness, seven cases | Smoke rejects a default and an additional Worker; proxy transport/gating preserves real content; cleanup releases/disarms gates; ambient endpoint configuration is ignored by the proxy and by the webhook receiver, which listens on loopback only and refuses an unsigned request; `KillAsync` leaves no child process; the receiver's cleanup releases held responses and unused gates. |
 | Diagram history durable MI, 1440×900 and 390×844 | A real async-after source enters an async-before sequential MI task. Before the Worker runs there is no target entry count; after fan-out, Refresh shows one traversal and two execution records, including the pending child. The real version-change form, compatibility preview and confirmation preserve the toggle and refresh the new exact version's rebound target evidence; two real votes produce one outgoing traversal. |
 | Diagram history identity, 1024×768 | The proxy holds genuine successful summary and version-filtered execution responses while a second tab changes identity. History resets and released old responses cannot restore counts/links. An ordinary reviewer can turn history on again but sees no restricted execution links. |
 | Diagram history durable boundary, 1440×900 | An initially true interrupting conditional boundary queues its real durable continuation. Worker execution adds exactly the ordinary incoming flow and the boundary's outgoing flow; keyboard list selection opens the boundary details. |
@@ -178,6 +228,16 @@ and timestamps. Native save dialogs and visual review remain manual gates.
 | Signals S14 (EVENT-04E), 1440×900 and 390×844 | Example 01 under its own family and signal name, three waiting instances, and the fixture's Worker stopped. A page throw with **Expires after** `5` **Seconds** reviews `5 seconds after the throw` and stays **Delivering**; once the expiry is behind the page's clock, the **Expiry** row adds `The expiry has passed. A Worker ends the pending deliveries when it runs.` and **Cancel pending deliveries** stays. `Signals.MaxOpenBroadcasts` is set to the number of API broadcasts that were delivering and not past their expiry after the throw, and a second throw is accepted once the first has expired (a `409` is tried again for a few seconds, because the database's clock decides); the setting is restored afterwards. After the Worker starts, the broadcast reads **Expired** with `3 expired`, every delivery reads **The broadcast expired before delivery**, nothing was delivered, and instance detail still lists the wait under **Waiting for signals**. A throw without an expiry then reaches all three. |
 | Signals S15 (EVENT-04E), 1440×900 | Example 01 under its own family, one waiting instance, Worker running. A payload whose `version` is text, thrown through the API with `expiresAfter` `PT10S`, finishes **Completed with issues** and the page offers **Retry 1 failed**. After the expiry and a reload the button is gone and the page says `This broadcast has expired, so its failed deliveries cannot be retried. Throw the signal again to reach the waits that are still open.`; the retry route returns `409` naming the expiry and changes nothing. |
 | Signals S16 (EVENT-04F), 1440×900 | Example 01 under its own family and signal name, three waiting instances, Worker running. **Signal catalog** lists the name under **Names in use without an entry** (`1 version`), and **Create entry** opens the form with the name filled in and focus on the description. An entry that fits Example 01's mappings (`version`, a required `number`; `effectiveDate`, an optional `date`) is typed, reviewed as fitting, and added. **Edit** with `version` changed to `string` reviews as `… v1 (#…): Signal catch event #2 mapping to 'policyVersion' is number, but the catalog entry of '…' defines 'version' as string.`, linked to the version, and offers no **Save**; the API's `PUT` of the same change returns `409` with that text and the entry keeps `number`. **Archive** shows the counts 1, 1, 3, 0, 0 with the version listed and no **Archive** button, and the API's archive returns `409` with `3 signal waits are open for it`. On **Signals** the **Catalog** panel shows both fields, the review's **Catalog** row names the entry, and a page throw of `{ "version": 8, "effectiveDate": "2026-12-01" }` reaches all three waits: **Completed** with `Delivered 3`, and each instance has one `signalReceived` row, no wait, and an active recalculation task. Captures `s16-refused-change`, `s16-archive-refused`, and `s16-throw-delivered`. |
+| Webhooks W1 (INT-02), three viewports | With capture off, **Webhooks** warns and an administrator adds a subscription to a receiver endpoint, for two event types and its own family. It is created paused, focus moves to the one-time secret, which the receiver is given; after **I saved it**, and after a reload, the secret is nowhere on the page. **Send test event** delivers `webhook.test` while paused and the receiver verifies it. The warning's link leads to **Engine settings**, where capture is turned on; after **Resume** a started instance delivers `instance.started` and `task.created`. The delivery's page shows the exact signed body byte for byte as the receiver got it and one succeeded attempt. No horizontal overflow. |
+| Webhooks W2, 1440×900 | A `500` once: the row shows **Retry scheduled**, then the retry succeeds by itself with the same `webhook-id` and body. Five `503`s in a row start a backoff the subscription's row shows; a probe then succeeds and the held deliveries follow. Two `400`s fail at once with `receiver_rejected`; a double click on one row's **Retry** sends one request, which succeeds, and the other row's **Discard** (confirmed) leaves it discarded with no action and nothing more sent. |
+| Webhooks W3, 1440×900 and a 390×844 capture | Twelve `400`s; with the subscription and failure-code filters applied, bulk **Retry failed…** opens a confirmation that states 12 and takes focus, and all twelve are retried and verified. A second group of twelve is settled by bulk **Discard queued and failed…**: the receiver gets nothing more and the API lists 12 succeeded and 12 discarded. |
+| Webhooks W4, 1440×900 | **Rotate secret** with the default overlap shows a new one-time secret; the next delivery carries two signatures, verified by the old and the new secret. A second rotation during the overlap is refused with the conflict message. After **Revoke previous key** (confirmed) the next delivery carries one signature, which only the new secret verifies. |
+| Webhooks W5, 1440×900 | With the Worker stopped, three instances start, **Edit** moves the URL to a second endpoint (destination revision 2), and three more start. Once the Worker runs, the first three arrive at the old endpoint and the next three at the new one. While paused, new instances raise no delivery and a test event is still delivered; after **Resume** nothing from the pause arrives. |
+| Webhooks W6, 1440×900 and a 390×844 capture | A `410` fails its delivery with `receiver_gone` and the row shows **Paused: receiver gone (410)**; **Resume** works. With the Worker stopped, **Archive** (confirmed) on a subscription with captured events; the restarted Worker records their deliveries as discarded and the receiver gets none. The archived row stays listed with no edit, test, rotation, pause, resume, or recovery action. **Retention** lists the webhook delivery and lifecycle event categories. |
+| Webhooks W7, 1440×900; the permission message at three viewports | A subscription to `signalBroadcast.completed` without a family receives one event when a broadcast thrown from **Signals** to one waiting instance finishes; its body names the page's broadcast, signal, and counts. With a rotated secret on screen, an identity change in a second tab removes the secret and the subscriptions. A user without the settings role sees only the permission message on **Webhooks** and at a delivery's address. |
+| Webhooks W8, 1440×900 | Two additional Workers share one queue: nine subscriptions with concurrency 4, each with an endpoint answering after 300 ms, and 100 instances. Each of the 900 deliveries arrives once, no endpoint ever has more than four requests in flight, both Workers' `/metrics` count successful sends that add up to 900, and **Webhooks** filters to 900 succeeded deliveries. |
+| Webhooks W9, 1440×900 | Two Workers run before the request. The endpoint records one request and holds it; the Worker whose `/metrics` reports the send is killed, then the gate is released. Once the lease expires the other Worker sends again with the same `webhook-id` and body, a later timestamp, and a valid signature: two receipts, one side effect. The delivery's page shows **Outcome unknown**, then **Succeeded**; the instance is unchanged and no incident opened. |
+| Webhooks W10, 1440×900 | Two Workers, three subscriptions whose endpoints answer after 200 ms, 100 instances (300 deliveries). Worker 1 is killed at 60 receipts; Worker 2 finishes: every delivery succeeds, each side effect happens once, at most 12 receipts repeat, and each repeat's first attempt has an unknown outcome. A new Worker then delivers the next 20 events once at each endpoint. |
 
 Runtime viewports are 1440×900, 1024×768 and 390×844. Administrative cases that
 are not viewport theories capture the relevant state at all three sizes.

@@ -58,6 +58,42 @@ public sealed partial class HostedProcess : IAsyncDisposable
 
     public bool HasExited => process?.HasExited ?? true;
 
+    /// <summary>The operating-system id of the started process, or null before it starts.</summary>
+    public int? ProcessId => process?.Id;
+
+    /// <summary>
+    /// Starts an arbitrary command with the same output capture and stop behavior, for harness tests that need a
+    /// process tree of their own. Application hosts use <see cref="Start"/>.
+    /// </summary>
+    public static HostedProcess StartCommand(
+        string name,
+        string fileName,
+        IEnumerable<string> arguments,
+        string workingDirectory,
+        string runDirectory,
+        HttpClient http)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = fileName,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = workingDirectory,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        foreach (var argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+        SanitizeEnvironment(startInfo.Environment);
+        var hosted = new HostedProcess(name, startInfo, http, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30));
+        hosted.Start(runDirectory);
+        return hosted;
+    }
+
     /// <summary>
     /// Starts <paramref name="dllPath"/> with the given environment overrides.
     /// Inherited application configuration variables are stripped first so a
@@ -326,6 +362,41 @@ public sealed partial class HostedProcess : IAsyncDisposable
         await DrainOutputAsync();
     }
 
+    /// <summary>
+    /// Ends the process and every child at once on every operating system, as a crash or a lost machine would:
+    /// no shutdown drain runs, so work the process held is left for lease recovery. <see cref="StopAsync"/> keeps
+    /// its own behavior, which on Linux and macOS lets a host drain.
+    /// </summary>
+    public async Task KillAsync()
+    {
+        if (process is null || process.HasExited)
+        {
+            await DrainOutputAsync();
+            return;
+        }
+
+        try
+        {
+            process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException)
+        {
+            // It exited between the check and the kill.
+        }
+
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(stopTimeout);
+        }
+        catch (TimeoutException failure)
+        {
+            throw new InvalidOperationException(
+                $"{name} could not be killed and may still be running (pid {process.Id}).{Environment.NewLine}{TailText()}",
+                failure);
+        }
+        await DrainOutputAsync();
+    }
+
     public string TailText()
     {
         List<string> captured;
@@ -369,6 +440,7 @@ public sealed partial class HostedProcess : IAsyncDisposable
             "WORKFLOWAI__",
             "WORKFLOWAIDOCUMENTS__",
             "FLOWBITWORKER__",
+            "WEBHOOKS__",
         ];
         string[] stripExact =
         [

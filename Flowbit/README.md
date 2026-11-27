@@ -2374,7 +2374,12 @@ To prove that the [lifecycle capture triggers](#lifecycle-webhooks) accept every
 producer path, run the same suite as a producer sweep. It turns capture on with an
 active subscription to all fifteen subscribable event types before the first test, and appends
 the number of recorded events per type to the report file when the run ends. Tests
-that delete events make those counts lower bounds:
+that delete events make those counts lower bounds. The sweep proves that capture
+breaks no producer path; the events of each path are asserted separately by
+`LifecycleEventCaptureTests`, whose `MessageStart` and `AdministrativeActions` files
+cover message starts and deliveries and immediate and batch administrative actions,
+and by `SignalBroadcastLifecycleEventTests`, whose `InstanceEvents` file covers the
+instance and task events of signal starts and deliveries (INT-02):
 
 ```powershell
 $env:FLOWBIT_TEST_LIFECYCLE_CAPTURE = 'all'

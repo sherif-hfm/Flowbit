@@ -17,9 +17,124 @@ public sealed class AcceptanceHarnessTests
         Assert.False(smoke.IsAcceptance);
         Assert.Equal(TimeSpan.FromMinutes(2), smoke.ScenarioBudget);
         await Assert.ThrowsAsync<InvalidOperationException>(smoke.StartWorkerAsync);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => smoke.StartAdditionalWorkerAsync());
         await Assert.ThrowsAsync<InvalidOperationException>(smoke.StopDatabaseForFailureAsync);
         await Assert.ThrowsAsync<InvalidOperationException>(smoke.ResumeDatabaseAfterFailureAsync);
         Assert.True(BrowserStackFixture.CreateForAcceptance(new()).IsAcceptance);
+    }
+
+    [Fact]
+    public async Task KillEndsTheWholeProcessTreeAtOnce()
+    {
+        var runDirectory = Directory.CreateTempSubdirectory("flowbit-harness-kill-").FullName;
+        try
+        {
+            // A shell whose child outlives a kill of the shell alone.
+            await using var tree = OperatingSystem.IsWindows()
+                ? HostedProcess.StartCommand("tree", "cmd.exe", ["/c", "ping -n 120 127.0.0.1 > nul"], runDirectory, runDirectory, new HttpClient())
+                : HostedProcess.StartCommand("tree", "/bin/sh", ["-c", "sleep 120; :"], runDirectory, runDirectory, new HttpClient());
+            var parent = tree.ProcessId!.Value;
+            var children = await WaitForChildrenAsync(parent);
+            Assert.NotEmpty(children);
+
+            await tree.KillAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.True(tree.HasExited);
+            foreach (var child in children)
+            {
+                Assert.False(IsRunning(child), $"Child process {child} of {parent} survived the kill.");
+            }
+        }
+        finally
+        {
+            Directory.Delete(runDirectory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task WebhookReceiverIgnoresAmbientKestrelEndpointsAndListensOnLoopbackOnly()
+    {
+        const string setting = "Kestrel__Endpoints__Unexpected__Url";
+        var previous = Environment.GetEnvironmentVariable(setting);
+        try
+        {
+            Environment.SetEnvironmentVariable(setting, "http://0.0.0.0:1");
+            await using var receiver = new WebhookReceiverService();
+            await receiver.StartAsync();
+            var address = new Uri(receiver.BaseAddress);
+            Assert.Equal("127.0.0.1", address.Host);
+            Assert.NotEqual(1, address.Port);
+            using var client = new HttpClient();
+            using var response = await client.PostAsync(receiver.UrlFor("harness"), new StringContent("{}"));
+            // Unsigned requests are refused and perform no side effect.
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.Equal(0, receiver.Endpoint("harness").SideEffects);
+            Assert.Single(receiver.Endpoint("harness").Requests);
+        }
+        finally { Environment.SetEnvironmentVariable(setting, previous); }
+    }
+
+    [Fact]
+    public async Task WebhookReceiverCleanupReleasesHeldResponsesAndUnusedGates()
+    {
+        await using var receiver = new WebhookReceiverService();
+        await receiver.StartAsync();
+        var endpoint = receiver.Endpoint("held");
+        var held = endpoint.HoldNext();
+        var unused = receiver.Endpoint("unused").HoldNext();
+        using var client = new HttpClient();
+        var pending = client.PostAsync(receiver.UrlFor("held"), new StringContent("{}"));
+        var entered = await held.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, entered.Sequence);
+        Assert.False(pending.IsCompleted);
+        Assert.Equal(1, endpoint.InFlight);
+
+        receiver.ReleaseAllGates();
+        using var released = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(HttpStatusCode.Unauthorized, released.StatusCode);
+        Assert.True(unused.IsReleased);
+        Assert.Equal(0, endpoint.InFlight);
+        Assert.Equal(1, endpoint.MaxInFlight);
+    }
+
+    private static async Task<int[]> WaitForChildrenAsync(int parent)
+    {
+        for (var attempt = 0; attempt < 50; attempt++)
+        {
+            var children = await ChildrenAsync(parent);
+            if (children.Length > 0) return children;
+            await Task.Delay(100);
+        }
+        return [];
+    }
+
+    private static async Task<int[]> ChildrenAsync(int parent)
+    {
+        var start = OperatingSystem.IsWindows()
+            ? new System.Diagnostics.ProcessStartInfo("powershell.exe",
+                ["-NoProfile", "-Command", $"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId"])
+            : new System.Diagnostics.ProcessStartInfo("pgrep", ["-P", parent.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        start.RedirectStandardOutput = true;
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var output = await process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        return [.. output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(line => int.Parse(line, System.Globalization.CultureInfo.InvariantCulture))];
+    }
+
+    private static bool IsRunning(int processId)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(processId);
+            return !process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
 
     [Fact]

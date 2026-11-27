@@ -15,7 +15,7 @@
 
 Subscriptions deliver committed lifecycle events to external systems: instance started, completed, faulted, cancelled, or reactivated; task created, assigned, completed, or cancelled; delegation granted; and incident opened. PostgreSQL triggers record each subscribed event in the transaction that makes the change. A separate PostgreSQL-backed queue in the Worker sends HTTP requests signed according to [Standard Webhooks](https://www.standardwebhooks.com/), records attempts, retries transient failures, backs off from unavailable receivers, and exposes failed deliveries for recovery.
 
-The event record also provides the foundation for [UI-13](ui-13-notification-center.md). [UI-05](ui-05-live-refresh.md) remains independent. The first release is complete under the revised acceptance scope below, and this document stays its plan and design record: [Current state](#current-state) records the verification evidence and the additional checks deferred to [INT-02](int-02-webhook-verification-follow-ups.md). The shipped behavior is described in the [developer guide](../developer-guide.md#lifecycle-webhooks), [API reference](../api-guide.md#lifecycle-webhooks), [UI guide](../ui-guide.md#lifecycle-webhooks), [deployment guide](../deployment.md#lifecycle-webhooks), and [database schema](../database-schema.md#lifecycle-webhooks).
+The event record also provides the foundation for [UI-13](ui-13-notification-center.md). [UI-05](ui-05-live-refresh.md) remains independent. The first release is complete under the revised acceptance scope below, and this document stays its plan and design record: [Current state](#current-state) records the verification evidence and the additional checks deferred to [INT-02](int-02-webhook-verification-follow-ups.md), which carried them out on 2026-11-27. The shipped behavior is described in the [developer guide](../developer-guide.md#lifecycle-webhooks), [API reference](../api-guide.md#lifecycle-webhooks), [UI guide](../ui-guide.md#lifecycle-webhooks), [deployment guide](../deployment.md#lifecycle-webhooks), and [database schema](../database-schema.md#lifecycle-webhooks).
 
 ## Why it adds value
 
@@ -27,7 +27,7 @@ The event record also provides the foundation for [UI-13](ui-13-notification-cen
 
 Revised on 2026-11-10 at the project owner's request: accept the implemented first release using the evidence in [Current state](#current-state). Additional performance measurements, automated browser and process-level crash acceptance, remaining producer assertions, and key-recovery rehearsals are deferred to [INT-02](int-02-webhook-verification-follow-ups.md). They are no longer completion gates for INT-01; this scope change does not claim those checks passed.
 
-- [x] Database triggers record all eleven event types in the [catalog](#2-event-catalog-and-producer-coverage) in their source transactions, with capture tests and a producer sweep as evidence. Dedicated message-start and administrative-action event assertions remain deferred.
+- [x] Database triggers record all eleven event types in the [catalog](#2-event-catalog-and-producer-coverage) in their source transactions, with capture tests and a producer sweep as evidence. Dedicated message-start and administrative-action event assertions were deferred and were added by [INT-02](int-02-webhook-verification-follow-ups.md#producer-assertions-package-d-2026-11-27) on 2026-11-27.
 - [x] Rolled-back mutations, unchanged command retries, and transitions that match no active subscription record nothing. Reactivation records `instance.reactivated` and can produce a later, distinct terminal event.
 - [x] Settings administrators manage subscriptions, filters, signing-key rotation, pause/resume, test events, and archival through the API and Flowbit.Ui.
 - [x] Payloads contain object identifiers, node external IDs, and bounded lifecycle metadata, never variables, business keys, workflow definitions, JWT claims, diagnostics, or credentials. Internal recipient identifiers support UI-13 without being sent externally.
@@ -98,16 +98,18 @@ Verified so far:
   - bulk retry from the first page retried only its two deliveries, which the receiver rejected again;
   - there was no horizontal overflow at 1024×768, 1440×900, or 390×844, and no console errors outside a deliberate UI restart.
 
-Deferred verification, tracked in [INT-02](int-02-webhook-verification-follow-ups.md) and no longer blocking **Done**:
+Deferred verification, tracked in [INT-02](int-02-webhook-verification-follow-ups.md) and no longer blocking **Done**. INT-02 is Done since 2026-11-27, and each line names where its evidence is:
 
-- Delivery throughput targets and capture cost with 0, 1, and 100 subscriptions and a 1,000-child multi-instance commit are not measured.
+- Delivery throughput targets and capture cost with 0, 1, and 100 subscriptions and a 1,000-child multi-instance commit are not measured. *Measured on 2026-11-27 in INT-02: [performance](int-02-webhook-verification-follow-ups.md#performance-package-a-2026-11-27). On a quiet machine both delivery targets are met, and 9.2 transactions per delivery are recorded. The targets missed on 2026-11-25 are explained by the load in that measurement window and by a receiver slower than 100 ms. A finding about stale subscription statistics went to [PERF-01](perf-01-throughput-and-worker-capacity.md#webhook-capture-lookup-effort-s-one-migration).*
 - Browser smoke tests now cover webhook time-zone labels and capture-setting navigation, but full subscription/delivery lifecycle scenarios and the multi-Worker crash/restart acceptance run, including receiver deduplication, remain deferred. Dispatch tests cover the following failure modes against real PostgreSQL:
   - acquirers racing at the same time;
   - lease loss during a send and a hard stop;
   - a Worker crash after the receiver accepted;
   - expired leases and stale finalizers.
-- Message-start and administrative-action producers have no per-path event assertions; the producer sweep shows only that they commit with capture on. Call-activity admission, version-change batch, and Worker timer-start incident paths now have them.
-- Restoring the key ring on another host, and the certificate-loss recovery steps in the [deployment guide](../deployment.md#signing-keys-and-the-key-ring), are not rehearsed end to end. Tests cover two hosts sharing the ring, a certificate change through `PreviousCertificates`, and a host that cannot unwrap the ring.
+
+  *Done on 2026-11-27 in INT-02: [browser lifecycle and several Workers](int-02-webhook-verification-follow-ups.md#browser-lifecycle-and-several-workers-packages-b-and-c-2026-11-27), scenarios W1 to W10 in the Worker-enabled acceptance suite, with W8 to W10 passing three times in a row.*
+- Message-start and administrative-action producers have no per-path event assertions; the producer sweep shows only that they commit with capture on. Call-activity admission, version-change batch, and Worker timer-start incident paths now have them. *Done on 2026-11-27 in INT-02: [producer assertions](int-02-webhook-verification-follow-ups.md#producer-assertions-package-d-2026-11-27) P1 to P20 in `LifecycleEventCaptureTests` and `SignalBroadcastLifecycleEventTests`, and a whole-suite producer sweep with no failure.*
+- Restoring the key ring on another host, and the certificate-loss recovery steps in the [deployment guide](../deployment.md#signing-keys-and-the-key-ring), are not rehearsed end to end. Tests cover two hosts sharing the ring, a certificate change through `PreviousCertificates`, and a host that cannot unwrap the ring. *Rehearsed on 2026-11-27 in INT-02: [recovery rehearsals](int-02-webhook-verification-follow-ups.md#recovery-rehearsals-package-e-2026-11-27) on a second stack and in Linux containers. They confirmed that a rotation with an overlap leaves deliveries failing after a certificate loss. The guide's steps were corrected: delivery off first, then revoke and rotate without an overlap, then retry. The guide now also warns that a restored copy sends the backup's pending deliveries.*
 
 ## Builds on
 
@@ -299,7 +301,7 @@ Archival first commits the subscription gate, then a bounded coordinator discard
 
 Initial operational defaults: 16 HTTP sends per Worker, per-subscription maximum concurrency 4 (settable from 1 to 16), fanout batch 100, poll interval 5 seconds, HTTP timeout 15 seconds (the low end of the Standard Webhooks recommendation), lease 60 seconds, heartbeat 15 seconds. Enforce per-subscription concurrency under the dispatch-state row lock, not just a process semaphore. An expired request may still reach the receiver while recovery starts: this is not strict remote serialization. Give webhook sends their own concurrency so dead receivers do not starve timers/call results. Update `WorkerConnectionPool` budgets/tests for dispatcher/fanout capacity. No database connection remains held during remote I/O.
 
-Throughput targets, with measurement deferred to [INT-02](int-02-webhook-verification-follow-ups.md): with the defaults and a receiver answering in 100 ms, target at least 25 deliveries per second for one subscription and at least 100 for one Worker across subscriptions; also record database transactions per delivery. These are unmeasured targets, not a first-release guarantee. Ordering is not promised, so nothing requires one request at a time. That limit would cap a subscription near 18,000 deliveries an hour at 200 ms, so the 400,000 or more events of a 200,000-instance `InstanceLoadTest` run would take over 22 hours to deliver.
+Throughput targets, with measurement deferred to [INT-02](int-02-webhook-verification-follow-ups.md): with the defaults and a receiver answering in 100 ms, target at least 25 deliveries per second for one subscription and at least 100 for one Worker across subscriptions; also record database transactions per delivery. These are targets, not a first-release guarantee. INT-02 [measured them](int-02-webhook-verification-follow-ups.md#performance-package-a-2026-11-27) on 2026-11-27 on one development machine with no other load: 27.0–27.9 deliveries per second for one subscription and 113.9–116.1 across ten, at about 9.2 transactions per delivery for one subscription. Ordering is not promised, so nothing requires one request at a time. That limit would cap a subscription near 18,000 deliveries an hour at 200 ms, so the 400,000 or more events of a 200,000-instance `InstanceLoadTest` run would take over 22 hours to deliver.
 
 ### 6. Acknowledgement, retry, and receiver behavior
 
@@ -439,23 +441,23 @@ Rollout:
 
 ### 11. Implementation phases and completion gates
 
-The phases below retain the original implementation plan. The revised [first release acceptance criteria](#first-release-acceptance-criteria) govern completion; the additional verification assigned to [INT-02](int-02-webhook-verification-follow-ups.md) is deferred. For each deployment, keep capture and delivery off until the rollout checks above pass.
+The phases below retain the original implementation plan. The revised [first release acceptance criteria](#first-release-acceptance-criteria) govern completion; the additional verification was deferred to [INT-02](int-02-webhook-verification-follow-ups.md), which completed it on 2026-11-27. For each deployment, keep capture and delivery off until the rollout checks above pass.
 
 | Phase | Work | Exit gate |
 | --- | --- | --- |
 | 1. Contracts/inventory | Pin the catalog, trigger transition rules, golden bodies, Standard Webhooks vectors, state/retry/backoff rules, DTOs, limits. | Every producer path mapped to its row change and expected events; representative payloads/signature vectors fixed. |
 | 2. Storage/capture | Migration, entities/repositories, capture functions and triggers, capture switch, immutable revisions, protected keys and key ring, audit. | Upgrade populated database; trigger, rollback, and concurrency constraints pass on real PostgreSQL. |
-| 3. Producer coverage | Prove API/Worker/raw SQL paths, set-based MI, and `ON CONFLICT` inserts, with no application producer code. | Capture tests and producer sweep accepted; dedicated message-start and administrative-action event assertions deferred to INT-02. |
+| 3. Producer coverage | Prove API/Worker/raw SQL paths, set-based MI, and `ON CONFLICT` inserts, with no application producer code. | Capture tests and producer sweep accepted; dedicated message-start and administrative-action event assertions deferred to INT-02, which added them on 2026-11-27. |
 | 4. API | Management, pause/resume, test events, rotation, paging, single and bulk recovery, the delegation filter, authorization, OpenAPI. | HTTP privilege/concurrency/secret-disclosure checks pass. |
-| 5. Dispatch | Fanout, leases/fairness/concurrency, receiver backoff and automatic pause, signatures, SSRF transport, retries/attempts/manual recovery. | Existing PostgreSQL dispatch tests and controlled-receiver checks accepted; process-level crash/restart/deduplication acceptance and throughput measurements deferred to INT-02. |
-| 6. Operations | Retention, pool budgets, telemetry, readiness, deployment/key-recovery/emergency-stop runbooks. | Existing retention, health, pool, and key-protection tests accepted; end-to-end key recovery and capture-load measurements deferred to INT-02. |
-| 7. UI/release | Pages/client/navigation, browser acceptance, receiver walkthrough, final docs. | Recorded manual browser evidence and revised acceptance criteria accepted; full automated browser lifecycle coverage deferred to INT-02. |
+| 5. Dispatch | Fanout, leases/fairness/concurrency, receiver backoff and automatic pause, signatures, SSRF transport, retries/attempts/manual recovery. | Existing PostgreSQL dispatch tests and controlled-receiver checks accepted; process-level crash/restart/deduplication acceptance and throughput measurements deferred to INT-02, which recorded both on 2026-11-27. |
+| 6. Operations | Retention, pool budgets, telemetry, readiness, deployment/key-recovery/emergency-stop runbooks. | Existing retention, health, pool, and key-protection tests accepted; end-to-end key recovery and capture-load measurements deferred to INT-02, which recorded both on 2026-11-27. |
+| 7. UI/release | Pages/client/navigation, browser acceptance, receiver walkthrough, final docs. | Recorded manual browser evidence and revised acceptance criteria accepted; full automated browser lifecycle coverage deferred to INT-02, which added it on 2026-11-27. |
 
 The original sequencing allowed phases 3/4 in parallel after phase 2 contracts settled, and UI work against phase 4 contracts while dispatch was completed. The 2026-11-10 scope decision defers only the verification listed in INT-02; it does not change shipped behavior or operational guidance.
 
 ### 12. Tests and verification
 
-This inventory includes both existing coverage and the additional checks deferred to [INT-02](int-02-webhook-verification-follow-ups.md). It is not a claim that every scenario has run; [Current state](#current-state) records the available evidence.
+This inventory includes both existing coverage and the additional checks deferred to [INT-02](int-02-webhook-verification-follow-ups.md). It is not a claim that every scenario has run; [Current state](#current-state) records the available evidence, and INT-02's page records which deferred checks ran and what was not done.
 
 | Area | Verification scenarios |
 | --- | --- |

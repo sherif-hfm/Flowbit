@@ -45,7 +45,8 @@ separate local [Flowbit.BrowserAcceptanceTests suite](../Flowbit.BrowserAcceptan
 It reuses these diagnostics, HTTP fixture helpers and host lifecycle with
 explicit acceptance options. The parameterless smoke fixture keeps durable
 publication disabled, does not launch a Worker or API proxy, and retains this
-suite's existing CI configuration.
+suite's existing CI configuration. It refuses an additional Worker as it refuses
+the default one.
 
 The separate [OpenID Connect browser scenarios](#openid-connect-browser-acceptance)
 exercise authorization code with and without PKCE, session isolation, refresh,
