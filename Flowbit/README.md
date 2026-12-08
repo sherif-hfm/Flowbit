@@ -301,6 +301,19 @@ expected result, and any API, Worker, or trusted configuration prerequisites.
 
 ## Storage
 
+Every pool built from `ConnectionStrings:Flowbit` (the runtime's, retention's, and
+the webhook queue's) goes through `FlowbitConnectionDefaults.Apply` in
+`AddInfrastructure`, which adds automatic statement preparation
+(`Max Auto Prepare=200`, `Auto Prepare Min Usages=2`) and `-c jit=off` unless the
+connection string sets them. Build a new pool from that same string so it gets them
+too. The node-execution search runs through `CustomPlanScope`, which runs it in a
+transaction with `SET LOCAL plan_cache_mode = force_custom_plan`, because its generic
+plan was much slower on a large database. The inbox does not: every task action reads
+it, and replanning it cost throughput. Keep any setting Flowbit makes transaction-scoped
+like that one, so a transaction-mode connection pooler stays safe. See
+[database connections](../docs/deployment.md#database-connections) for the
+measurements, connection poolers, and migrations applied while a host runs.
+
 ### Waiting-task roles
 
 User tasks and selectable, non-default outgoing flows can use `rolesVariable`

@@ -573,6 +573,7 @@ Each firing of a Parallel, Inclusive, or Complex gateway writes one row. Exclusi
 | `CompletionReason`, `CompletedAt` | Why and when the execution closed. |
 
 - **Primary key:** `Id`
+- **Indexes:** `InstanceId` (`IX_gateway_executions_InstanceId`), for routing and instance detail, which read every execution of an instance, and for the cascade from `workflow_instances`; (`InstanceId`, `Status`), (`InstanceId`, `GatewayNodeId`, `Status`), and (`ParentBranchId`, `Status`), each where `Status = 'active'`. `AddGatewayExecutionInstanceIndex` builds the first concurrently, outside a transaction.
 - **References:** `InstanceId` → [`workflow_instances`](#workflow_instances) (required, `CASCADE`); `InterruptingTokenId` → [`execution_tokens`](#execution_tokens) (optional, `NO ACTION`); `ParentBranchId` → [`gateway_branches`](#gateway_branches) (optional, `NO ACTION`)
 - **Referenced by:** [`complex_gateway_states`](#complex_gateway_states).`ActiveExecutionId`, [`gateway_branches`](#gateway_branches).`ExecutionId`
 

@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Not started. The [plan](#plan) is a proposal from 2026-11-25. Its phase order and first release were agreed on 2026-11-26, after the wider load tests; set **Planned** once the [open questions](#open-questions) are decided. |
+| Status | In progress since 2026-12-07: phase 1 is implemented and being measured, see [phase 1 results](#phase-1-results-2026-12-07). Phases 2 and 3 each need a design before they start, and phases 4 to 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
 | Category | Performance and capacity |
 | Effort | L for all six phases; the first release is S, then M to L, then M |
 | Priority | Not ranked |
@@ -22,7 +22,7 @@ Keep a deployment fast as its data grows, then raise how much work it carries, i
 5. Run fewer database statements for each transition.
 6. Store less for each completed instance.
 
-The first release is phases 1 to 3. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
+The first release is phases 1 to 3. Phase 1 is planned and can start; phases 2 and 3 each need a design first, as [status by part](#status-by-part) says. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
 
 ## Why it adds value
 
@@ -31,7 +31,7 @@ The first release is phases 1 to 3. Each later phase is planned and released on 
 - **Retention cannot keep history small.** A retention run clears about 20 finished instances for each category, so the hourly runs clear about 480 a day. History then grows without limit, which makes the two problems above worse.
 - **Searches across all history fail.** On a million completed requests, a node-execution search over one day's 1.37 million visits passed the 30-second timeout and returned `500`.
 - **Much of this is cheap to fix.** One index should restore most of the lost throughput, and turning PostgreSQL's JIT compiler off made inboxes 3 to 4 times faster on 250,000 open tasks.
-- **A setting alone gives about 30% on a small database.** Preparing statements automatically raised purchase throughput from about 3.7 to 4.9 requests per second, with no code change. It is not a default, so no deployment has it.
+- **A setting alone gives about 30% on a small database.** Preparing statements automatically raised purchase throughput from about 3.7 to 4.9 requests per second, with no code change. It was not a default, so no deployment had it; phase 1 made it one.
 - **A burst of users fails requests.** With no pool size set, 132 simultaneous users exhausted PostgreSQL's connections, and 42 instance starts failed with `500`.
 - **Signals and scripts wait behind timers.** At a load one Worker can carry, timer jobs began on time while script jobs waited 4 to 7 seconds at the median. Past that load, a signal delivery waited 3 minutes behind routine timers.
 - **Capacity costs too much database work.** One purchase request ran 908 database statements, about 40 for each HTTP request, and added about 54 KB.
@@ -44,21 +44,25 @@ Each figure is measured with the [lifecycle load test](../../Flowbit/tools/Lifec
 - **The history database:** 100,000 real purchase requests copied nine times, which is about one million completed requests.
 - **The combined database:** the history database with about 30,000 requests parked at the manager's review.
 
-The targets are proposals from one set of runs, and the plan may revise them.
+The targets are proposals from one set of runs, and the plan may revise them. How a figure counts, set on 2026-12-07:
+
+- **Rates.** A rate is the median of three runs of the same configuration, and this page records all three. On a small database, five runs without prepared statements ranged from 2.03 to 3.79 purchase requests per second, so one run decides nothing.
+- **Read times.** A read's time is its median over the load test's `--probe-repeat` requests, 30 by default, unless the criterion names another measure.
+- **Baselines.** Each "it was" figure below comes from the runs of 2026-11-25 and 26, on an earlier build. Before a phase changes anything, measure its baseline again in the same way at the current commit, and compare with that.
 
 Quick fixes (phase 1):
 
-- [ ] On the history database, 8 users complete at least 3.3 purchase requests per second. It was 1.31, and 3.87 on a small database.
-- [ ] No table an instance owns is read by a full scan during a purchase-request run on the history database. `pg_stat_user_tables` shows this, and a migration adds each index that was missing.
-- [ ] Flowbit's database sessions run with PostgreSQL's JIT compiler off, by default or through a documented setting, and on the open-task database every inbox probe takes at most 1.2 seconds.
-- [ ] The Compose stack gives PostgreSQL at least 1 GB of shared memory, and the [deployment guide](../deployment.md) says why.
-- [ ] The Compose stack, the documented host commands, and the deployment guide set a `Maximum Pool Size` on the API and automatic statement preparation on the API and the Worker. A comparison recorded on this page chose the values.
-- [ ] A host started without a pool size on its connection string logs a warning that names the setting, as the Worker already does for its own pool.
-- [ ] 132 virtual users starting at the same moment (`--ramp 0`) complete without a `53300` error.
-- [ ] On a small database, purchase requests reach at least 4.7 per second at 8 users, 25% above the 3.7 of 2026-11-25.
-- [ ] With prepared statements on, no read probe on the three databases is slower than with them off.
-- [ ] Prepared statements stay correct across an upgrade: a host that outlives a migration either keeps working or stops with a clear message, and the upgrade guide says which.
-- [ ] The full test suite and both browser suites pass with the new settings.
+- [x] On the history database, 8 users complete at least 3.3 purchase requests per second. It was 1.31, and 3.87 on a small database. Met on 2026-12-07: 4.96, 4.72, 4.93 with phase 1, against 1.36, 1.38, 1.39 before it.
+- [x] No table an instance owns is read by a full scan during a purchase-request run on the history database. `pg_stat_user_tables` shows this, and a migration adds each index that was missing. Met: only `gateway_executions` was, and `AddGatewayExecutionInstanceIndex` adds its index.
+- [ ] Flowbit's database sessions run with PostgreSQL's JIT compiler off, by default or through a documented setting, and on the open-task database every inbox probe takes at most 1.2 seconds. Partly met: JIT is off by default, and the inboxes took 1.06–1.35 s instead of 3.4–3.9 s with it, but a manager's inbox (1.32–1.35 s) and the Finance pool's amount filter (1.13–1.26 s) stay above 1.2 s with or without preparation. Left to phase 2.
+- [x] The Compose stack gives PostgreSQL at least 1 GB of shared memory, and the [deployment guide](../deployment.md) says why. Met: `shm_size: 1gb`, explained under the [local Compose stack](../deployment.md#local-docker-compose-stack).
+- [x] The Compose stack, the documented host commands, and the deployment guide set a `Maximum Pool Size` on the API and automatic statement preparation on the API and the Worker. A comparison recorded on this page chose the values. Met: preparation is a default of the data source, so every host gets it; the comparison is under [phase 1 results](#phase-1-results-2026-12-07).
+- [x] A host started without a pool size on its connection string logs a warning that names the setting, as the Worker already does for its own pool. Met for the API; the Worker sizes its own pool.
+- [x] 132 virtual users starting at the same moment (`--ramp 0`) complete without a `53300` error. Met with the API's pool at 60.
+- [x] On a small database, purchase requests reach at least 4.7 per second at 8 users, 25% above the 3.7 of 2026-11-25. Met: 4.52, 4.95, 4.94; 3.07, 3.27, 3.66 without preparation.
+- [ ] With prepared statements on, no read probe on the three databases is slower than with them off. Not met by decision: on the history and combined databases none was, and the node-execution search forces custom plans, but on the open-task database the inboxes keep generic plans and were 1–3% slower in the last run, a manager's inbox 17% in an earlier one. Forcing custom plans for the inbox cost 5–17% of purchase throughput, so the user chose on 2026-12-08 to leave the inbox to phase 2.
+- [x] Prepared statements stay correct across an upgrade: a host that outlives a migration either keeps working or stops with a clear message, and the upgrade guide says which. Met: it keeps working after one `0A000` failure for each affected statement and connection, and the [deployment guide](../deployment.md#database-connections) and the upgrade rules say so and when to restart.
+- [x] The full test suite and both browser suites pass with the new settings. Met on 2026-12-08 with the final code: 6,669 tests, 157 smoke scenarios, and 193 acceptance scenarios. An earlier smoke run failed one Local-login case at 1440×900 on a page that did not become interactive within 5 seconds; that case passed on its own rerun and in the final run.
 
 Reads at scale (phase 2):
 
@@ -94,7 +98,106 @@ All phases:
 
 ## Current state
 
-Verified on 2026-11-26: none of this is implemented, and no fix below has been tried. The hosts measured were built at commit `a367ede`; later commits changed only tools and documentation. The figures come from one Windows machine with 4 logical processors and 32 GB, with PostgreSQL 17 in Docker Desktop at its default configuration, the API and Worker as Release builds, and the load tool on the same machine. The tables of the runs are in [Capacity planning](../deployment.md#capacity-planning) and are not repeated here.
+Verified on 2026-11-26: none of this is implemented, and no fix below has been tried. The hosts measured were built at commit `a367ede`. The figures come from one Windows machine with 4 logical processors and 32 GB, with PostgreSQL 17 in Docker Desktop at its default configuration, the API and Worker as Release builds, and the load tool on the same machine. The tables of the runs are in [Capacity planning](../deployment.md#capacity-planning) and are not repeated here.
+
+Checked again on 2026-12-07, at commit `9966d78`: still none of this is implemented.
+
+- **What changed since the measured build.** [EVENT-04G](event-04g-parallel-signal-delivery.md) (`e1ffd38`) changed the Worker's job leasing, its wake-up and queue-statistics statements, and retention's busy check, and added two migrations. [INT-02](int-02-webhook-verification-follow-ups.md) changed no product code. So the figures under [The Worker](#the-worker) and the polling times describe the earlier build, and phase 1 measures them again before it compares.
+- **Code facts read again, which still hold.** `gateway_executions` has only its partial indexes for active rows. The only index on a queued job's due time leads with the queue class and priority. Retention removes one instance in a batch and at most 20 batches for a category. `compose.yaml` sets no `shm_size`, and neither it nor the data source sets a pool size or statement preparation. `flowbit.lifecycle_event_targets` is defined only in `AddOutboundLifecycleWebhooks`.
+- **Not checked.** Whether the three test databases still exist; Docker Desktop was not running.
+
+The sections after [phase 1 results](#phase-1-results-2026-12-07) describe the state before phase 1.
+
+### Phase 1 results (2026-12-07)
+
+Measured on the same machine, at commit `9966d78` for the baseline and with phase 1's changes on top of it for the rest. PostgreSQL 17 ran in Docker Desktop at its default configuration, with `--shm-size=1g` and `pg_stat_statements` loaded. The API and Worker were Release builds published to one folder on one disk, the API with `Maximum Pool Size=60`. The idle Compose stack shared the machine, as in the recorded runs. Every rate is the median of three 3-minute runs at 8 users, after a warm-up. The node-execution search was given custom plans last. The purchase, Worker, burst, and migration runs measured before that never run the search; the probes of the history and combined databases did, with generic plans, and it was no slower there than without preparation.
+
+**What changed.**
+
+- The migration `AddGatewayExecutionInstanceIndex` builds `IX_gateway_executions_InstanceId` concurrently, outside a transaction. EF had added no index for that foreign key, because the partial indexes for active rows start with `InstanceId`.
+- `FlowbitConnectionDefaults` gives every pool built from `ConnectionStrings:Flowbit` automatic statement preparation (`Max Auto Prepare=200`, `Auto Prepare Min Usages=2`) and `-c jit=off`, unless the connection string sets them. The user decided on 2026-12-07 that the data source applies both, because no deployment puts a transaction-mode pooler in front of PostgreSQL.
+- The node-execution search runs through `CustomPlanScope`, in a transaction with `SET LOCAL plan_cache_mode = force_custom_plan`; see the open-task database below. It was first a session setting with a reset afterwards, and became transaction-scoped on 2026-12-08 so that it holds behind a transaction-mode connection pooler.
+- The API warns at startup when its connection string sets no `Maximum Pool Size`.
+- The Compose stack gives PostgreSQL `shm_size: 1gb` and the API `Maximum Pool Size=60` (`FLOWBIT_API_DB_POOL_SIZE`). The getting-started commands set the pool size too.
+
+**The history database.** The kept `lt_history` held the million completed requests and 32,625 requests parked at the manager's review. With the user's agreement, those 32,625 were cancelled through the API before these runs, so this history database has 1,007,560 completed and 32,625 cancelled requests and no open work.
+
+| Build | Purchase requests per second | **Approve**, p50 / p95 |
+| --- | --- | --- |
+| Before phase 1 | 1.36, 1.38, 1.39 | 979 / 1,652 ms |
+| Before, with the index built by hand | 3.61, 3.75, 3.73 | 352 / 443 ms |
+| Before, with the index, preparation, and JIT off set in the connection strings | 4.85, 4.86, 4.97 | 284 / 362 ms |
+| Phase 1 | 4.96, 4.72, 4.93 | 283 / 395 ms |
+
+- Before phase 1, `pg_stat_user_tables` showed 18,300 full scans of `gateway_executions` reading 15.3 billion rows over the three runs, and its two reads were 95% of the database's execution time. With the index, no table an instance owns was read by a full scan. The only full scans left were of settings and definition tables of a few rows, tables that were empty, and `workflow_jobs`, which the load tool's own job report reads.
+- A plain `CREATE INDEX` on the 2 million rows took 2.6 seconds while 8 users ran, and up to 6 sessions waited on its lock. `CREATE INDEX CONCURRENTLY` took 3.7 seconds, and no session waited.
+- Probes on this database, prepared and not, without JIT and with it: a completed instance's detail took 19–30 ms, against 128–149 ms before; the instance search filtered by amount 4.5–4.8 s, as before. Its count statement took 3.55 seconds in `psql` with JIT on and with it off. Once, probed right after three purchase runs, that search passed the 30-second timeout and returned `500`; four later probes, one of them right after runs, took 4.5–4.8 seconds. The node-execution search over the last day now covered only that day's 83,000–147,000 visits, because the copies are older, so it cannot be compared with its `500` of 2026-11-26.
+
+**The combined database.** After those runs, 16 users parked 30,000 requests at the manager's review on the history database with the phase 1 build, at 45.7 per second throughout; on 2026-11-26 parking slowed from 35 to about 20 per second. After `ANALYZE` of the task, instance, and token tables, the probes took, median of 10:
+
+| Probe | With preparation | Without |
+| --- | ---: | ---: |
+| A manager's inbox, 300 tasks | 413 ms | 420 ms |
+| An empty Finance inbox | 124 ms | 125 ms |
+| Running instances, first page of 30,000 | 27 ms | 26 ms |
+| Task management, first page of 30,000 | 3.3 s | 3.3 s |
+| Active node executions | 322 ms | 323 ms |
+| Instances filtered by amount | 4.6 s | 4.6 s |
+| A completed instance's detail | 20–25 ms | 23–25 ms |
+
+On 2026-11-26 a manager's inbox of 327 tasks took 57 seconds on such a database, task management 48, and running instances 6.3. This database differs from that one in its 32,625 cancelled requests and fresh statistics, and the 57-second plan was never captured, so phase 1 is not shown to have caused the difference. Phase 2 still targets these reads.
+
+**A small database.** A fresh database, 400 warm-up requests, the phase 1 build:
+
+| Connection settings | Purchase requests per second | **Approve**, p50 / p95 |
+| --- | --- | --- |
+| Preparation off (`Max Auto Prepare=0`) | 3.07, 3.27, 3.66 | 397 / 527 ms |
+| `Max Auto Prepare=200;Auto Prepare Min Usages=2` (the default) | 4.52, 4.95, 4.94 | 279 / 342 ms |
+| `Max Auto Prepare=200;Auto Prepare Min Usages=5` | 4.96, 4.95, 4.92 | 278 / 343 ms |
+| The default, with custom plans forced for every statement | 4.07, 4.09, 4.10 | 324 / 406 ms |
+| Phase 1 as it ships: the default, with custom plans forced for the node-execution search only, measured after the runs above | 4.87, 4.88, 4.87 | 280 / 350 ms |
+
+- The values were chosen from this comparison. Preparation raised the rate by half; the minimum usage made no difference, so the default keeps 2, the value measured on the large databases, which also prepares a statement sooner on a quiet connection. The purchase path used 165 distinct statements, and the mixed run below 245 across the API and the Worker, so 200 a connection holds nearly all of what one host runs.
+- Preparation costs server memory: after the mixed run a warm API connection held 16–18 MB, against 7.4 MB without preparation, about 10 MB more for each pooled connection.
+- With preparation Npgsql resets a pooled connection with seven lighter statements instead of `DISCARD ALL`, so the database ran more, cheaper statements: about 2,200 per purchase request instead of 900, at about 5% of execution time. Phase 5's first step, one connection for each request scope, removes most of them.
+
+**The open-task database.** The phase 1 build parked 150,000 requests at the manager's review with 16 users, at 52.9, 56.8, and 55.4 per second, then 50,000 at the budget check at 16.2 per second: 250,000 open tasks and 3.4 GB, as on 2026-11-26. The probes, median of 30:
+
+| Probe | Preparation and generic plans | Preparation off | Preparation off, JIT on | Preparation, custom plans forced | Phase 1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A manager's inbox, 1,500 tasks | 1.55 s | 1.32 s | 3.72 s | 1.31 s | 1.35 s |
+| The Finance pool, 50,000 tasks | 1.11 s | 1.06 s | 3.54 s | 1.07 s | 1.09 s |
+| The Finance pool, by due date | 1.09 s | 1.06 s | 3.57 s | 1.07 s | 1.10 s |
+| The Finance pool, page 100 | 1.09 s | 1.07 s | 3.37 s | 1.07 s | 1.08 s |
+| The Finance pool, amount filter | 1.11 s | 1.26 s | 3.90 s | 1.25 s | 1.13 s |
+| Task management, first page | 6.4 s | 6.4 s | 6.4 s | 6.4 s | 6.4 s |
+| Active node executions | 464 ms | 458 ms | 512 ms | 459 ms | 460 ms |
+| Node executions completed in the last day, 500,000 | 1.04 s | 606 ms | 637 ms | 608 ms | 612 ms |
+| Running instances, first page of 200,000 | 34 ms | 34 ms | 46 ms | 33 ms | 33 ms |
+
+- **JIT off holds.** With JIT on, every inbox took 3.4–3.9 seconds, against 1.06–1.32 without it, and no probe was faster with it.
+- **Generic plans slowed two reads.** After five executions PostgreSQL may keep one generic plan for a prepared statement. A manager's inbox was then 17% slower than without preparation, and the node-execution search over the last day 72% slower. Forcing custom plans for every statement removed both, but on the small database it lowered the rate to 4.07, 4.09, and 4.10 purchase requests per second. Forcing them for the inbox and the search alone removed both too, but replanning the inbox added about 20 ms to each of the 9 inbox reads of a purchase request: in alternating runs on the small database the rate was 4.65, 4.63, 4.70 and then 4.37, 4.07, 4.04 with it, against 4.94, 4.78, 4.89 without it. The user decided on 2026-12-08 that only the node-execution search forces custom plans (`CustomPlanScope`), and that the inbox keeps its generic plan until phase 2 rewrites it. With that build a manager's inbox took 1.35 seconds, 2.5% slower than without preparation, against 17% in the first run with generic plans: how much a generic plan costs varies with the plan PostgreSQL settles on.
+- **The inbox criterion is missed.** Without JIT the inboxes took 1.06–1.35 seconds, with preparation and without, so a manager's inbox and the Finance pool's amount filter stay above 1.2 seconds whatever the connection settings. On 2026-11-26 the same probes took 0.85–0.99 seconds with JIT off; the difference is not explained. Phase 2 restructures the inbox statement.
+
+**132 users at once.** 8 purchase-request, 120 timer, and 4 signal users with `--ramp 0` for 3 minutes completed 434, 526, and 97 cases, with no failure, no operation error, and no `53300` in the API log. PostgreSQL saw at most 75 connections: the API's 60 and the Worker's. Requests waited for a pooled connection instead: the timer cases' start took 5 seconds at p95.
+
+**The Worker.** 300 timer users and 8 signal users for 3 minutes, one Worker with the default 8 slots, two runs each. Times are how long after its due time a job began, p50 / p95:
+
+| Measure | Preparation off | Phase 1 defaults |
+| --- | --- | --- |
+| Timer firings | 0.12 / 4.24 s and 0.10 / 3.00 s | 0.08 / 0.73 s and 0.06 / 0.32 s |
+| Timer boundaries | 0.08 / 1.35 s and 0.06 / 1.27 s | 0.04 / 0.66 s and 0.03 / 0.22 s |
+| Reminder script jobs | 7.54 / 12.69 s and 9.08 / 17.02 s | 0.80 / 7.12 s and 0.58 / 6.68 s |
+| Signal deliveries | 6.95 / 12.69 s and 0.75 / 15.32 s | 0.29 / 2.80 s and 0.19 / 3.05 s |
+| Signal cases per second | 0.24 and 0.34 | 1.06 and 1.17 |
+| Reminders fired before their task closed | 1,802 of 1,962 and 1,736 of 1,992 | 2,010 of 2,010, twice |
+| Jobs finished per second | 21.8 and 22.1 | 23.4 and 23.6 |
+
+The script jobs' p95 of about 7 seconds is the activity backlog that phase 4 addresses: the Worker finished about 23 jobs a second, at its limit.
+
+**Migrations while the hosts run.** With 8 users running, applying `AddGatewayExecutionInstanceIndex` down and up again, and adding a column to `workflow_instances`, failed nothing. Adding a column to `user_tasks` failed 8 task-management searches, which read `ut.*`, within 5 seconds: one for each pooled connection. Widening `user_tasks."NodeName"` failed 80 of 695 purchase requests within about 10 seconds. Each failure was `0A000: cached plan must not change result type`, and Npgsql prepared the statement again for the next call. The [deployment guide](../deployment.md#database-connections) and the upgrade rules say so.
+
+**Tests.** The full suite passed on the final code: 6,669 tests, and so did the browser smoke suite (157) and the acceptance suite (193). New tests cover the defaults and their explicit overrides in both spellings, the Worker's pool rewrite, every pool `AddInfrastructure` builds, and, against PostgreSQL, sessions with `jit = off` across pooled reuse, preparation from the second use, the valid index after the migration, and `CustomPlanScope` running its read in one transaction, setting the plan mode back inside a caller's transaction, and keeping a failed read's own error. Every advisory lock Flowbit takes is transaction-scoped, so a connection's reset cannot release or keep one.
 
 ### History slows every transition
 
@@ -207,6 +310,7 @@ Purchase requests at 8 users, 300 for each run, on one small database. Only the 
 - **No fix is measured.** The index's effect is arithmetic, and the inbox's 57 seconds has no captured plan.
 - **The large data is uniform.** The million requests are nine copies of one run, the open tasks sit at two steps, and old instances have the highest ids, which real data does not.
 - **One machine, one run each.** Every process shared four processors, and no configuration was repeated.
+- **The Worker figures predate EVENT-04G.** The leasing statements changed after the runs, so the Worker table and the polling times are measured again before phase 1 compares with them.
 
 ## Builds on
 
@@ -220,19 +324,30 @@ Purchase requests at 8 users, 300 for each run, on one small database. Only the 
 
 ## Open questions
 
-First release:
+Grouped by phase on 2026-12-07. A question that a step answers does not hold its phase back. A decision is needed before the step named with it.
 
-- **Does the index restore the rate?** Create it by hand on the history database and measure before anything else. If the rate stays low, what is the next cost?
-- **Building the index.** Does a plain `CREATE INDEX` hold writes too long on a large live table, or must it be built `CONCURRENTLY` in a migration of its own that runs outside a transaction?
-- **Where to turn JIT off.** In the connection string (`Options=-c jit=off`), applied by the data source, or only documented as `ALTER DATABASE ... SET jit = off`? Does any Flowbit statement run faster with JIT on?
-- **Prepared statements on large tables.** After a few uses PostgreSQL may keep one generic plan for a prepared statement. Is that plan as good as a fresh one for the inbox and the searches, or do those statements need `plan_cache_mode = force_custom_plan`?
-- **Why 57 seconds?** What plan did the inbox statement run with on the combined database, and why did the planner not start from the actor's own tasks?
-- **Exact totals.** Inboxes, task management, and searches return an exact total today, and counting is much of their cost. Keep it, cap it, or make it optional? Any change is an API contract change.
-- **Searches that cannot finish.** Which limit applies, and what does the caller get: a `400` that asks for a narrower search, or a partial page?
+Phase 1, which can start with these open:
+
+All six were answered on 2026-12-07; [phase 1 results](#phase-1-results-2026-12-07) has the measurements.
+
+- **Does the index restore the rate?** Step 1 answers it: create the index by hand on the history database and measure before anything else. If the rate stays low, what is the next cost? *Answered: yes, from 1.38 to 3.73 purchase requests per second, and no other table an instance owns was read by full scans.*
+- **Building the index.** Step 1 records the build time and whether writes waited, and that decides step 2. Does a plain `CREATE INDEX` hold writes too long on a large live table, or must it be built `CONCURRENTLY` in a migration of its own that runs outside a transaction? *Answered: concurrently, in a migration of its own. On 2 million rows a plain build took 2.6 seconds and held up to 6 sessions; a concurrent one took 3.7 seconds and held none.*
+- **Where to turn JIT off.** A decision, needed before step 3. In the connection string (`Options=-c jit=off`), applied by the data source, or only documented as `ALTER DATABASE ... SET jit = off`? Step 3 also measures whether any Flowbit statement runs faster with JIT on. *Decided by the user: the data source applies it unless the connection string sets `jit` itself.*
+- **Prepared statements on large tables.** Step 6 answers it with the read probes. After a few uses PostgreSQL may keep one generic plan for a prepared statement. Is that plan as good as a fresh one for the inbox and the searches, or do those statements need `plan_cache_mode = force_custom_plan`? *Answered: on the history and combined databases no probe was slower with preparation, but on the open-task database generic plans made a manager's inbox 17% slower and the node-execution search over a day 72% slower. Forcing custom plans everywhere cost about 17% of purchase throughput, and forcing them for the inbox alone 5–17%, because every task action reads it. The user decided on 2026-12-08 that only the node-execution search forces them, through `CustomPlanScope`; the inbox's 17% stays for phase 2.*
+- **Prepared statements and migrations.** Step 6 answers it. Does a host that outlives a schema change fail with `cached plan must not change result type`? Which upgrades already stop every host, and what should the others do? *Answered: yes, once for each affected statement and pooled connection, when a migration changes a returned column or adds a column to a table read with `*`; an index changes nothing. The deployment guide tells operators to stop or restart hosts around such migrations, or to run without preparation through them.*
+- **Connection poolers.** Only the user can answer, and step 7 needs the answer. Does any deployment put a transaction-mode pooler in front of PostgreSQL? Prepared statements need care there, so the answer decides whether preparation may be a default in code or only a documented connection-string value. *Answered by the user: no deployment does, so preparation is a default of the data source. On 2026-12-08 the user asked what PgBouncer would need. The only code change was to make the node-execution search's plan setting transaction-scoped; the [deployment guide](../deployment.md#database-connections) now gives the settings for each pool mode: PgBouncer 1.21 or later with `max_prepared_statements` in transaction mode, or `Max Auto Prepare=0` with an older one; JIT turned off for the database where the pooler drops the `options` startup parameter; and the Worker and migrations on direct connections. None of it was measured behind a pooler.*
+
+Phase 2, each needed for its design:
+
+- **Why 57 seconds?** Step 1 answers it. What plan did the inbox statement run with on the combined database, and why did the planner not start from the actor's own tasks?
+- **Exact totals.** A decision. Inboxes, task management, and searches return an exact total today, and counting is much of their cost. Keep it, cap it, or make it optional? Any change is an API contract change.
+- **Searches that cannot finish.** A decision. Which limit applies, and what does the caller get: a `400` that asks for a narrower search, or a partial page?
+- **Role pools.** Raised on 2026-12-07. Selecting an actor's own tasks first narrows an assignee's or a claimant's inbox, but every task of a role pool matches by role. Can the Finance pool's first page of 50,000 meet 500 ms while its total stays exact, or does that target depend on the decision on exact totals?
+
+Phase 3, each needed for its design:
+
 - **Retention's budget.** Why one instance in a batch and 20 batches in a run? Which of these protect running work, and which can grow with the backlog?
-- **Retention on real data.** Old instances had the highest ids in the copied database. Did that slow each batch, and what does a run remove when old instances have the lowest ids?
-- **Prepared statements and migrations.** Does a host that outlives a schema change fail with `cached plan must not change result type`? Which upgrades already stop every host, and what should the others do?
-- **Connection poolers.** Does any deployment put a transaction-mode pooler in front of PostgreSQL? Prepared statements need care there.
+- **Retention on real data.** Step 1 answers it. Old instances had the highest ids in the copied database. Did that slow each batch, and what does a run remove when old instances have the lowest ids?
 
 Later phases:
 
@@ -251,9 +366,23 @@ Later phases:
 
   Should it ship with phase 1, or on its own?
 
+  Proposed on 2026-12-07 and not yet agreed: the rewrite, because refreshed statistics can go stale again, shipped on its own after phase 1, because the function runs inside every captured commit.
+
 ## Plan
 
-A proposal. Each phase ends with its figures recorded on this page and in [Capacity planning](../deployment.md#capacity-planning).
+Each phase ends with its figures recorded on this page and in [Capacity planning](../deployment.md#capacity-planning).
+
+### Status by part
+
+Set on 2026-12-07. Only phase 1 is a plan that work can start from. The steps under the other phases are an outline, and each phase needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
+
+| Part | Status | Before work starts |
+| --- | --- | --- |
+| Phase 1: quick fixes | Implemented | Implemented and measured on 2026-12-07 and 08; see its [results](#phase-1-results-2026-12-07). Two of its criteria are not met and pass to phase 2: inboxes on 250,000 open tasks take up to 1.35 s, not 1.2 s, and with prepared statements the inbox keeps generic plans, by the user's decision. |
+| Phase 2: reads at scale | Needs a design | The plans its step 1 captures, which can be taken while phase 1 measures on the same databases. The decisions on exact totals and on searches that cannot finish. Then a design that names each statement's new shape, each index and its migration, the documented search error, and the tests, with the cases of the comparison test listed. |
+| Phase 3: retention | Needs a design | Its step 1 measurement, and an answer to why a run removes one instance in a batch and at most 20 batches for a category. Then a design that names the new budget, what bounds it while work runs, the preview's statement, and the tests. |
+| Phases 4 to 6 | Not planned | Each is planned on its own after the first release, starting from its own measuring step. |
+| Webhook capture lookup | Needs a decision | The choice of fix and of when it ships. Its steps are otherwise complete. |
 
 ### Risk to current features
 
@@ -269,11 +398,11 @@ No phase is meant to change what a workflow does, what an API returns, or what a
 | 6. Smaller rows | Medium | Moving the snapshots out of `node_executions` needs a migration and changes what the node-activity pages read. | A migration with a backfill, the node-execution API tests, and a browser check of the Activity pages. |
 | Capture lookup | Medium | The function runs inside the commit of every captured transition. A mistake could record an event for the wrong subscriptions, miss one, or fail the commit. | The capture tests, a test that compares the old and the new function over generated subscriptions, and the whole-suite producer sweep. |
 
-What is verified so far: with automatic preparation on, about 2,100 purchase requests and 1,050 timer and signal cases completed without a failure, on a small database. That covers the paths the load test uses and nothing else. The test suites have not been run with the settings, and no other change in this plan has been tried.
+What is verified so far: phase 1 is implemented and measured, with the full test suite passing on its defaults; see [phase 1 results](#phase-1-results-2026-12-07). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. No change of a later phase has been tried.
 
 ### Phase 1: quick fixes (effort S, one migration)
 
-1. Measure the index first. On the history database, create an index on `gateway_executions ("InstanceId")` by hand, then rerun the 8-user purchase run and the probes. Record the build time and whether writes waited. If the rate stays low, find the next cost with `sql/top-statements.sql` before going on.
+1. Measure the index first. On the history database, measure the 8-user purchase run and the probes again at the current commit, counted as the [acceptance criteria](#first-release-acceptance-criteria) say. Then create an index on `gateway_executions ("InstanceId")` by hand and rerun both. Record the build time and whether writes waited. If the rate stays low, find the next cost with `sql/top-statements.sql` before going on.
 2. Add the index in a migration, built as step 1 and the open question decide. After a purchase run on the history database, read `pg_stat_user_tables` for any other table an instance owns that was read by full scans, and add what is missing.
 3. Turn JIT off for Flowbit's sessions where the open question decides, and rerun the open-task probes.
 4. Give the Compose PostgreSQL service a `shm_size` of at least 1 GB.
@@ -286,11 +415,11 @@ What is verified so far: with automatic preparation on, about 2,100 purchase req
 7. Decide where the connection defaults live: in the connection strings of `compose.yaml` and the documented commands, or applied in `ServiceCollectionExtensions.cs` when the connection string leaves them out. Prefer the second if step 6 finds no risk, so every deployment gets them.
 8. Warn at startup when the API's connection string has no pool size.
 9. Update `compose.yaml`, `.env.example`, [getting started](../getting-started.md) in PowerShell and Bash, [deployment](../deployment.md) configuration and capacity planning, the [database schema reference](../database-schema.md) for the index, and the load test's README.
-10. Rerun the connection-settings and Worker tables above, the 132-user burst, and the purchase runs on the large databases, and record them.
+10. Rerun the connection-settings and Worker tables above, the 132-user burst, and the purchase runs on the large databases, and record them. Measure the columns without the settings again too, because the Worker's leasing changed after the runs above.
 
 ### Phase 2: reads at scale (effort M to L)
 
-No step may change who sees a task or an instance.
+An outline, not yet a plan: [status by part](#status-by-part) lists what its design needs. No step may change who sees a task or an instance.
 
 1. Capture the plans that ran. For the inbox count and page, task management, the running-instances search, and the node-execution search, record what each reads on the open-task, history, and combined databases, with real parameter values.
 2. Restructure the inbox statement so the actor's own conditions select the candidates first, through the indexes `user_tasks` already has: assignee, claimant, roles, and delegation. Join instances, evaluate visibility conditions, and rank one item per actor for those candidates only. Membership, total, order, and paging stay decided in PostgreSQL.
@@ -301,6 +430,8 @@ No step may change who sees a task or an instance.
 7. Add a probe for an actor with no tasks to the load test. Rerun the probes on the three databases and the purchase run with inbox reads, and record them.
 
 ### Phase 3: retention that keeps up (effort M)
+
+An outline, not yet a plan: [status by part](#status-by-part) lists what its design needs.
 
 1. Measure a run on data whose oldest instances have the lowest ids, which needs an option in `sql/copy-history.sql`, and record what one batch reads and how long it takes.
 2. Raise what a run removes: several instances in a batch, more batches when the backlog is large, or the next run at once when one ends at its budget and the queue is idle. Keep the per-instance lock, the pruned marker in the same transaction, skipped locked instances, and the busy-queue check.

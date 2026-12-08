@@ -99,7 +99,7 @@ In a dedicated terminal, explicitly override the database and JWT configuration.
 PowerShell:
 
 ```powershell
-$env:ConnectionStrings__Flowbit = 'Host=127.0.0.1;Port=55439;Database=flowbit_docs;Username=flowbit;Password=flowbit-docs-local-only'
+$env:ConnectionStrings__Flowbit = 'Host=127.0.0.1;Port=55439;Database=flowbit_docs;Username=flowbit;Password=flowbit-docs-local-only;Maximum Pool Size=60'
 $env:Authentication__Mode = 'DevelopmentToken'
 $env:Jwt__Issuer = 'flowbit-docs-dev'
 $env:Jwt__Audience = 'flowbit-docs-api'
@@ -110,7 +110,7 @@ dotnet run --no-launch-profile --project ./Flowbit/src/Flowbit.Api/Flowbit.Api.c
 Bash:
 
 ```bash
-export ConnectionStrings__Flowbit='Host=127.0.0.1;Port=55439;Database=flowbit_docs;Username=flowbit;Password=flowbit-docs-local-only'
+export ConnectionStrings__Flowbit='Host=127.0.0.1;Port=55439;Database=flowbit_docs;Username=flowbit;Password=flowbit-docs-local-only;Maximum Pool Size=60'
 export Authentication__Mode=DevelopmentToken
 export Jwt__Issuer='flowbit-docs-dev'
 export Jwt__Audience='flowbit-docs-api'
@@ -118,7 +118,7 @@ export Jwt__Key='flowbit-docs-demo-signing-key-only-2026-09-09'
 dotnet run --no-launch-profile --project ./Flowbit/src/Flowbit.Api/Flowbit.Api.csproj -- --environment Development --urls http://127.0.0.1:15017
 ```
 
-Wait for the successful migration message and the listening URL. **Development startup applies database migrations.** For an existing or production database, use the explicit migration and upgrade procedure in [Deployment](deployment.md).
+Wait for the successful migration message and the listening URL. `Maximum Pool Size` caps the API's database connections so the Worker you start later still gets some; without it the API logs a warning. See [database connections](deployment.md#database-connections). **Development startup applies database migrations.** For an existing or production database, use the explicit migration and upgrade procedure in [Deployment](deployment.md).
 
 Development exposes [Swagger](http://127.0.0.1:15017/swagger) and the [OpenAPI document](http://127.0.0.1:15017/openapi/v1.json). These development endpoints are not production health probes.
 

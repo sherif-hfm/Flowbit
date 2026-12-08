@@ -387,6 +387,16 @@ try
         app.Logger.LogWarning("WorkflowAi:{Setting} belongs to the replaced AI authoring engine and is ignored.", setting);
     foreach (var setting in aiOptions.ConfiguredRelocatedSettings)
         app.Logger.LogWarning("WorkflowAi:{Setting} is no longer used and is ignored; configure AI models, endpoints and keys on the AI models page.", setting);
+    // Npgsql's default pool equals PostgreSQL's default connection limit, so a burst of
+    // requests on one API can leave no connection for the Worker or another replica.
+    if ((builder.Configuration.GetConnectionString("Flowbit")
+            ?? builder.Configuration.GetConnectionString("WorkflowEngine")) is { } databaseConnection
+        && !FlowbitConnectionDefaults.SetsMaxPoolSize(databaseConnection))
+    {
+        app.Logger.LogWarning(
+            "The database connection string sets no Maximum Pool Size, so this API may open Npgsql's default of {Default} connections, PostgreSQL's default max_connections. Set Maximum Pool Size so the pools of every API and Worker fit below the server's limit.",
+            100);
+    }
 
     app.UseSerilogRequestLogging();
 

@@ -1090,6 +1090,12 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
                 .HasFilter("\"Status\" = 'active'");
             entity.HasIndex(e => new { e.ParentBranchId, e.Status })
                 .HasFilter("\"Status\" = 'active'");
+            // Every gateway execution of an instance, finished ones included: routing and instance
+            // detail read them all, and the cascade from workflow_instances finds them by it. EF adds
+            // no index of its own for the foreign key, because the partial ones above start with it.
+            // AddGatewayExecutionInstanceIndex builds it concurrently (PERF-01).
+            entity.HasIndex(e => e.InstanceId)
+                .HasDatabaseName("IX_gateway_executions_InstanceId");
             entity.HasOne(e => e.Instance)
                 .WithMany(e => e.GatewayExecutions)
                 .HasForeignKey(e => e.InstanceId)

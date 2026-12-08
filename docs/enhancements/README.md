@@ -163,7 +163,7 @@ These items come from measurements, recorded in [Capacity planning](../deploymen
 
 | ID | Item | Effort | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| [PERF-01](perf-01-throughput-and-worker-capacity.md) | Throughput and Worker capacity | L | None | Not started |
+| [PERF-01](perf-01-throughput-and-worker-capacity.md) | Throughput and Worker capacity | L | None | In progress (phase 1) |
 
 ## Documentation housekeeping
 

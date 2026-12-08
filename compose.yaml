@@ -30,6 +30,8 @@ x-webhook-certificate: &webhook-certificate
 services:
   postgres:
     image: postgres:17-alpine
+    # Docker's default 64 MB of /dev/shm fails PostgreSQL's parallel queries on large tables (53100).
+    shm_size: 1gb
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-flowbit}
       POSTGRES_USER: ${POSTGRES_USER:-flowbit}
@@ -52,6 +54,9 @@ services:
       dockerfile: Flowbit/src/Flowbit.Api/Dockerfile
     environment:
       <<: [*runtime-environment, *jwt-environment]
+      # The API's own pool limit, so a burst of requests leaves connections for the Worker;
+      # the Worker sizes its pool from its slots. See docs/deployment.md#database-connections.
+      ConnectionStrings__Flowbit: Host=postgres;Port=5432;Database=${POSTGRES_DB:-flowbit};Username=${POSTGRES_USER:-flowbit};Maximum Pool Size=${FLOWBIT_API_DB_POOL_SIZE:-60}
       ASPNETCORE_HTTP_PORTS: "8080"
       Authentication__Mode: DevelopmentToken
       WorkflowDurableProcessing__PublicationEnabled: "true"

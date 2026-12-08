@@ -158,12 +158,19 @@ process 100 connections, which is also PostgreSQL's default `max_connections`,
 so a burst of users leaves none for the Worker and fails requests with
 `53300: sorry, too many clients already`.
 
+The API and Worker prepare statements automatically and turn PostgreSQL's JIT
+compiler off unless the connection string sets them; see
+[database connections](../../../docs/deployment.md#database-connections). To
+measure without them, add `;Max Auto Prepare=0;Options=-c jit=on` to both
+connection strings. The database container gets `--shm-size=1g`, because
+Docker's default 64 MB of shared memory fails large parallel queries.
+
 ### PowerShell
 
 Start a disposable PostgreSQL 17 database:
 
 ```powershell
-docker run -d --name flowbit-load-pg -e POSTGRES_USER=flowbit -e POSTGRES_PASSWORD=load-test-only -e POSTGRES_DB=flowbit_load -p 127.0.0.1:55447:5432 postgres:17
+docker run -d --name flowbit-load-pg --shm-size=1g -e POSTGRES_USER=flowbit -e POSTGRES_PASSWORD=load-test-only -e POSTGRES_DB=flowbit_load -p 127.0.0.1:55447:5432 postgres:17
 ```
 
 Start the API in a second terminal. It applies migrations, then logs
@@ -206,7 +213,7 @@ docker rm -f flowbit-load-pg
 Start a disposable PostgreSQL 17 database:
 
 ```bash
-docker run -d --name flowbit-load-pg -e POSTGRES_USER=flowbit -e POSTGRES_PASSWORD=load-test-only -e POSTGRES_DB=flowbit_load -p 127.0.0.1:55447:5432 postgres:17
+docker run -d --name flowbit-load-pg --shm-size=1g -e POSTGRES_USER=flowbit -e POSTGRES_PASSWORD=load-test-only -e POSTGRES_DB=flowbit_load -p 127.0.0.1:55447:5432 postgres:17
 ```
 
 Start the API in a second terminal. It applies migrations, then logs
@@ -562,9 +569,9 @@ gives each copy its own business key. It checks before copying that every id
 column of the tables it copies is accounted for, and afterwards that every
 foreign key and reference of the copied rows points at a row of the same
 instance; it stops with an error otherwise, and it refuses to run twice on one
-database. Stop the API and Worker while it runs. Start the PostgreSQL container
-for this with `--shm-size=1g` after `docker run`: Docker's default 64 MB of shared
-memory makes large parallel queries fail with `53100`. `--check-copies` then reads
+database. Stop the API and Worker while it runs. The container needs the
+`--shm-size=1g` of the commands above: Docker's default 64 MB of shared memory
+makes large parallel queries fail with `53100`. `--check-copies` then reads
 random originals and every copy of each through the API and compares their
 detail, diagram history, and node executions, leaving out ids, times, and
 business keys.

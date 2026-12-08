@@ -562,6 +562,27 @@ Storage follows the hybrid design:
 - All Flowbit tables, owned sequences, indexes, constraints, and EF migration
   history live in the fixed PostgreSQL `flowbit` schema. Table names below are
   shown without that schema qualifier for readability.
+- **Connection defaults.** `AddInfrastructure` passes `ConnectionStrings:Flowbit`
+  through `FlowbitConnectionDefaults.Apply`, which adds automatic statement
+  preparation (`Max Auto Prepare=200`, `Auto Prepare Min Usages=2`) and
+  `-c jit=off` unless the string sets them, and builds the runtime, retention,
+  and webhook pools from the result. Build any new pool from that string. The
+  node-execution search runs through `CustomPlanScope.RunAsync`, which runs it in
+  a transaction with `SET LOCAL plan_cache_mode = force_custom_plan`, because its
+  generic plan was much slower on large data. Replanning costs milliseconds per
+  call: on the inbox, which every task action reads, it cost 5–17% of
+  throughput, so measure a read's request rate before adding it to the scope.
+  Keep session state out of request and job code: any setting is `SET LOCAL` in
+  a transaction and any advisory lock `pg_advisory_xact_lock`, so a
+  transaction-mode pooler such as PgBouncer stays safe; only the Worker's two
+  `LISTEN` connections hold a session. A
+  prepared statement fails once per pooled connection with `0A000` after a
+  migration changes a column it returns, so hosts stop or restart around
+  migrations. The API warns at startup when its string sets no
+  `Maximum Pool Size`. An index that EF would add for a foreign key is skipped
+  when a partial index starts with the key's columns, as
+  `IX_gateway_executions_InstanceId` showed (PERF-01); declare a full index when
+  the key is read without the partial predicate.
 
 - Workflow definitions are immutable/versioned JSONB snapshots in
   `workflow_definitions`. Each row also carries `WorkflowKey`, an indexed string

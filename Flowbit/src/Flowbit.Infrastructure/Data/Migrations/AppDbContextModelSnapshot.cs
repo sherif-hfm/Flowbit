@@ -1113,6 +1113,9 @@ namespace Flowbit.Infrastructure.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("InstanceId")
+                        .HasDatabaseName("IX_gateway_executions_InstanceId");
+
                     b.HasIndex("InterruptingTokenId");
 
                     b.HasIndex("InstanceId", "Status")

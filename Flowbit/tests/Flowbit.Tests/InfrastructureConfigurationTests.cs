@@ -59,6 +59,44 @@ public sealed class InfrastructureConfigurationTests
     }
 
     [Fact]
+    public async Task AddInfrastructure_GivesEveryPoolTheConnectionDefaults()
+    {
+        // The webhook pool is only asynchronously disposable.
+        await using var provider = BuildProvider(BuildConfiguration(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Flowbit"] = ConnectionString("flowbit_primary")
+        }));
+
+        foreach (var connectionString in new[]
+                 {
+                     provider.GetRequiredService<NpgsqlDataSource>().ConnectionString,
+                     provider.GetRequiredService<RetentionDataSource>().DataSource.ConnectionString,
+                     provider.GetRequiredService<WebhookDataSource>().DataSource.ConnectionString
+                 })
+        {
+            var connection = new NpgsqlConnectionStringBuilder(connectionString);
+            Assert.Equal(FlowbitConnectionDefaults.MaxAutoPrepare, connection.MaxAutoPrepare);
+            Assert.Equal(FlowbitConnectionDefaults.AutoPrepareMinUsages, connection.AutoPrepareMinUsages);
+            Assert.Equal("-c jit=off", connection.Options);
+        }
+    }
+
+    [Fact]
+    public void AddInfrastructure_KeepsTheDefaultsAConnectionStringSets()
+    {
+        using var provider = BuildProvider(BuildConfiguration(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Flowbit"] = ConnectionString("flowbit_primary")
+                + ";Max Auto Prepare=0;Options=-c jit=on"
+        }));
+
+        var connection = new NpgsqlConnectionStringBuilder(
+            provider.GetRequiredService<NpgsqlDataSource>().ConnectionString);
+        Assert.Equal(0, connection.MaxAutoPrepare);
+        Assert.Equal("-c jit=on", connection.Options);
+    }
+
+    [Fact]
     public void AddInfrastructure_DisablesHttpClientGlobalTimeoutForNodeLevelTimeouts()
     {
         var configuration = BuildConfiguration(new Dictionary<string, string?>

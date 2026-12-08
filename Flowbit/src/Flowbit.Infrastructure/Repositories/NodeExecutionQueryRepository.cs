@@ -114,43 +114,47 @@ public sealed class NodeExecutionQueryRepository(AppDbContext dbContext)
     {
         var asOf = DateTimeOffset.UtcNow;
         var (where, arguments) = BuildWhere(query, authorization, asOf);
-        var totalCount = await dbContext.Database
-            .SqlQueryRaw<long>(
-                $"SELECT COUNT(*) AS \"Value\" {FromSql} {where}",
-                BuildParameters(arguments))
-            .SingleAsync(cancellationToken);
-
-        if (totalCount == 0)
+        // A generic plan of these statements was much slower on a large database (PERF-01).
+        return await CustomPlanScope.RunAsync(dbContext, async ct =>
         {
+            var totalCount = await dbContext.Database
+                .SqlQueryRaw<long>(
+                    $"SELECT COUNT(*) AS \"Value\" {FromSql} {where}",
+                    BuildParameters(arguments))
+                .SingleAsync(ct);
+
+            if (totalCount == 0)
+            {
+                return new PagedResult<NodeExecutionSummaryDto>(
+                    [],
+                    query.Page,
+                    query.PageSize,
+                    totalCount);
+            }
+
+            var pageArguments = new List<(string Name, object Value)>(arguments)
+            {
+                ("take", query.PageSize),
+                ("skip", (long)(query.Page - 1) * query.PageSize)
+            };
+            var rows = await dbContext.Database
+                .SqlQueryRaw<NodeExecutionPageRow>(
+                    $"""
+                    {ProjectionSql}
+                    {FromSql}
+                    {where}
+                    ORDER BY {BuildOrderBy(query.Sort)}
+                    LIMIT @take OFFSET @skip
+                    """,
+                    BuildParameters(pageArguments))
+                .ToListAsync(ct);
+
             return new PagedResult<NodeExecutionSummaryDto>(
-                [],
+                rows.Select(ToSummary).ToList(),
                 query.Page,
                 query.PageSize,
                 totalCount);
-        }
-
-        var pageArguments = new List<(string Name, object Value)>(arguments)
-        {
-            ("take", query.PageSize),
-            ("skip", (long)(query.Page - 1) * query.PageSize)
-        };
-        var rows = await dbContext.Database
-            .SqlQueryRaw<NodeExecutionPageRow>(
-                $"""
-                {ProjectionSql}
-                {FromSql}
-                {where}
-                ORDER BY {BuildOrderBy(query.Sort)}
-                LIMIT @take OFFSET @skip
-                """,
-                BuildParameters(pageArguments))
-            .ToListAsync(cancellationToken);
-
-        return new PagedResult<NodeExecutionSummaryDto>(
-            rows.Select(ToSummary).ToList(),
-            query.Page,
-            query.PageSize,
-            totalCount);
+        }, cancellationToken);
     }
 
     public async Task<NodeExecutionDetailDto?> GetAsync(

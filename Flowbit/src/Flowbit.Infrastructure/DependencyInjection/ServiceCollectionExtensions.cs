@@ -20,10 +20,13 @@ public static class ServiceCollectionExtensions
         this IServiceCollection services,
         IConfiguration configuration)
     {
-        var connectionString = configuration.GetConnectionString("Flowbit")
+        // Every pool below, the runtime's, retention's, and the webhook queue's, gets the same
+        // defaults: automatic statement preparation and JIT off, unless the string sets them.
+        var connectionString = FlowbitConnectionDefaults.Apply(
+            configuration.GetConnectionString("Flowbit")
             ?? configuration.GetConnectionString("WorkflowEngine")
             ?? throw new InvalidOperationException(
-                "Connection string 'Flowbit' is missing (legacy key 'WorkflowEngine' is also supported).");
+                "Connection string 'Flowbit' is missing (legacy key 'WorkflowEngine' is also supported)."));
 
         // The container builds each pool, so it also disposes it when its host stops. A
         // pool registered as a ready-made instance is never disposed: its idle connections
