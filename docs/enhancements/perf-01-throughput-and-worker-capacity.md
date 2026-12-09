@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | In progress since 2026-12-07: phase 1 is implemented and being measured, see [phase 1 results](#phase-1-results-2026-12-07). Phases 2 and 3 each need a design before they start, and phases 4 to 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
+| Status | In progress since 2026-12-07: phase 1 is implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07). Phase 2 is planned since 2026-12-09, see its [evidence](#phase-2-evidence-2026-12-09) and its [plan](#phase-2-reads-at-scale-effort-m-to-l). Phase 3 needs a design before it starts, and phases 4 to 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
 | Category | Performance and capacity |
 | Effort | L for all six phases; the first release is S, then M to L, then M |
 | Priority | Not ranked |
@@ -22,7 +22,7 @@ Keep a deployment fast as its data grows, then raise how much work it carries, i
 5. Run fewer database statements for each transition.
 6. Store less for each completed instance.
 
-The first release is phases 1 to 3. Phase 1 is planned and can start; phases 2 and 3 each need a design first, as [status by part](#status-by-part) says. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
+The first release is phases 1 to 3. Phase 1 is implemented, phase 2 is planned, and phase 3 needs a design first, as [status by part](#status-by-part) says. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
 
 ## Why it adds value
 
@@ -64,16 +64,19 @@ Quick fixes (phase 1):
 - [x] Prepared statements stay correct across an upgrade: a host that outlives a migration either keeps working or stops with a clear message, and the upgrade guide says which. Met: it keeps working after one `0A000` failure for each affected statement and connection, and the [deployment guide](../deployment.md#database-connections) and the upgrade rules say so and when to restart.
 - [x] The full test suite and both browser suites pass with the new settings. Met on 2026-12-08 with the final code: 6,669 tests, 157 smoke scenarios, and 193 acceptance scenarios. An earlier smoke run failed one Local-login case at 1440×900 on a page that did not become interactive within 5 seconds; that case passed on its own rerun and in the final run.
 
-Reads at scale (phase 2):
+Reads at scale (phase 2), revised on 2026-12-09 with the [phase 2 evidence](#phase-2-evidence-2026-12-09):
 
-- [ ] On the open-task database, a manager's inbox of 1,500 tasks takes at most 100 ms at the median, the Finance pool's first page of 50,000 at most 500 ms, and the inbox of an actor with no tasks at most 50 ms. The first two took 3.6 and 3.4 seconds, and an empty Finance inbox took 1.1 seconds at 150,000 open tasks.
-- [ ] On the combined database, a manager's inbox takes at most 200 ms. It took 57 seconds.
+- [ ] On the open-task database, a manager's inbox of 1,500 tasks takes at most 100 ms at the median, the Finance pool's first page of 50,000 at most 500 ms, and the inbox of an actor with no tasks at most 50 ms. The first two took 3.6 and 3.4 seconds, and an empty Finance inbox took 1.1 seconds at 150,000 open tasks. Since phase 1 they take 1.35 and 1.09 seconds.
+- [ ] On the combined database, a manager's inbox takes at most 200 ms. It took 57 seconds, and 0.41 seconds since phase 1.
 - [ ] On the open-task database, 8 users who open the inbox before each action complete at least 2.8 purchase requests per second. They completed 0.20, and 3.76 without the inbox reads.
-- [ ] Task management's first page takes at most 1 second on the open-task database and on the combined database. It took 6.4 and 48 seconds.
-- [ ] The first page of running instances takes at most 200 ms on the combined database. It took 6.3 seconds.
-- [ ] No search returns `500` because it ran out of time. On the history database, the node-execution search over the last day finishes within 5 seconds, and a search that cannot finish within its limit returns a documented error that tells the caller to narrow it.
-- [ ] With 150,000 queued jobs and none due, each of the Worker's polling statements takes under 5 ms on average. The wake-up query took 128 ms.
-- [ ] Every inbox, task-management, and search response keeps its current membership, order, and paging. A test runs the old and the new inbox statements over generated data that covers roles, assignment, claims, delegation, one item per actor, visibility conditions, filters, and sorts, and compares their results.
+- [ ] Task management's first page takes at most 1 second on the open-task database and on the combined database. It took 6.4 and 48 seconds, and 6.4 and 3.3 seconds since phase 1.
+- [ ] The first page of running instances takes at most 200 ms on the combined database. It took 6.3 seconds, and 27–29 ms since phase 1. Phase 2 does not change this statement, so this criterion is a check that it stays there.
+- [ ] No search returns `500` because it ran out of time. A search that passes its limit, 15 seconds by default, returns `400` with the code `search_too_broad`. On the combined database, the node-execution search for visits completed in a window that holds at least 1.2 million of them finishes within 5 seconds, wherever in the history the window lies. Revised: the criterion named the last day, which holds no visit on a copied history.
+- [ ] With 150,000 queued jobs and none due, each of the Worker's polling statements takes under 5 ms on average. The wake-up query took 128 ms, and 66 ms at the current commit.
+- [ ] Every inbox, task-management, and search response keeps its current membership, total, order, and paging. A test runs the old and the new inbox statements over generated data that covers roles, assignment, claims, delegation, one item per actor, visibility conditions, filters, and sorts, and compares their results. The plan lists its cases.
+- [ ] With prepared statements on, no inbox probe on the three databases is slower than with them off. Carried over from phase 1, where the inbox kept a generic plan that was 1–17% slower.
+- [ ] An inbox whose pool tasks are claimed by other users is no slower than the same inbox with them unclaimed. Added: the claim-bypass check costs time for each such task, and no probe had one.
+- [ ] On a small database, 8 users still complete at least 4.7 purchase requests per second, the phase 1 criterion, with the new indexes and the search limit in place.
 
 Retention (phase 3):
 
@@ -106,7 +109,7 @@ Checked again on 2026-12-07, at commit `9966d78`: still none of this is implemen
 - **Code facts read again, which still hold.** `gateway_executions` has only its partial indexes for active rows. The only index on a queued job's due time leads with the queue class and priority. Retention removes one instance in a batch and at most 20 batches for a category. `compose.yaml` sets no `shm_size`, and neither it nor the data source sets a pool size or statement preparation. `flowbit.lifecycle_event_targets` is defined only in `AddOutboundLifecycleWebhooks`.
 - **Not checked.** Whether the three test databases still exist; Docker Desktop was not running.
 
-The sections after [phase 1 results](#phase-1-results-2026-12-07) describe the state before phase 1.
+The sections after [phase 2 evidence](#phase-2-evidence-2026-12-09) describe the state before phase 1.
 
 ### Phase 1 results (2026-12-07)
 
@@ -198,6 +201,59 @@ The script jobs' p95 of about 7 seconds is the activity backlog that phase 4 add
 **Migrations while the hosts run.** With 8 users running, applying `AddGatewayExecutionInstanceIndex` down and up again, and adding a column to `workflow_instances`, failed nothing. Adding a column to `user_tasks` failed 8 task-management searches, which read `ut.*`, within 5 seconds: one for each pooled connection. Widening `user_tasks."NodeName"` failed 80 of 695 purchase requests within about 10 seconds. Each failure was `0A000: cached plan must not change result type`, and Npgsql prepared the statement again for the next call. The [deployment guide](../deployment.md#database-connections) and the upgrade rules say so.
 
 **Tests.** The full suite passed on the final code: 6,669 tests, and so did the browser smoke suite (157) and the acceptance suite (193). New tests cover the defaults and their explicit overrides in both spellings, the Worker's pool rewrite, every pool `AddInfrastructure` builds, and, against PostgreSQL, sessions with `jit = off` across pooled reuse, preparation from the second use, the valid index after the migration, and `CustomPlanScope` running its read in one transaction, setting the plan mode back inside a caller's transaction, and keeping a failed read's own error. Every advisory lock Flowbit takes is transaction-scoped, so a connection's reset cannot release or keep one.
+
+### Phase 2 evidence (2026-12-09)
+
+Measured at commit `b69d7c8` on the same machine and databases as phase 1, with the API as a Release build at its default connection settings. No product code changed.
+
+- **How the plans were captured.** PostgreSQL logged the plan of every statement over 40 ms, with its real parameters (`auto_explain` with `log_analyze`), while the load test's probes ran. Logging makes a statement a little slower than in the phase 1 tables.
+- **How the prototypes ran.** In psql, inside transactions that were rolled back, so the databases keep no index or function from them. Each prototype returned the same total as the current statement: 1,500, 50,000, 0, and 250,000.
+- **The databases.** The open-task database holds 250,000 active tasks, 200,000 running instances, and 150,000 queued jobs. The combined database holds 30,000 active tasks among 4.74 million, 1,016,989 completed instances, and 13.96 million node executions.
+
+**What the slow statements read.**
+
+| Statement | Database | Time | What it reads |
+| --- | --- | ---: | --- |
+| Inbox count, a manager with 1,500 tasks | Open-task | 0.75–0.94 s | Every active task: all 250,000 through `IX_user_tasks_InstanceId_Status`, which starts with the instance, so the whole index. It checks the roles of 200,000, joins 150,000 running instances, runs the delegation lookup 150,000 times, and only then applies the assignee, which keeps 1,500. |
+| Inbox page, the same manager | Open-task | 0.80 s | The same again, then 50 rows. |
+| Inbox count and page, the Finance pool of 50,000 | Open-task | 0.61 and 0.62 s | The same scan. 50,000 tasks pass. The delegation lookup runs 50,000 times, and ranking one item per actor sorts all 50,000, on disk in the page statement. |
+| Inbox count, a manager with 300 tasks | Combined | 0.25 s | All 30,000 active tasks through `IX_user_tasks_Status_CreatedAt_Id`, then the assignee. |
+| Task management count | Open-task | 6.5 s | About 6.2 s is the manager-role check on the definition's JSON. It runs once for each of the 250,000 tasks, because its condition also names the task's status. The joins take 0.36 s. |
+| Task management count | Combined | 1.8 s | The same check, 60,000 times: 1.6 s. |
+| Node-execution page, visits completed in 27 days that hold 1,249,076 | Combined | 9.1 s | It walks `IX_node_executions_UpdatedAt_Id` backward from the newest visit and discards every visit newer than the window. The count took 1.55 s. |
+| Instance search by amount, count | Combined | 3.4 s, and 35.7 s with nothing cached | 334,697 instances match. The variable index finds them, but with 4 MB of `work_mem` the bitmap is lossy and 7.3 million rows are checked again. With 64 MB it took 1.8 s. |
+| Worker wake-up | Open-task | 66 ms | Every job, 200,000 rows on 19,432 pages, for the earliest due time of the queued ones. |
+| Queue statistics | Open-task | 80 ms | The same scan, for the jobs that are due. |
+
+**Findings.**
+
+- **The inbox cannot start from the actor.** Ownership is one `OR` over the assignee, claims, the definition's claim-bypass flows, and a delegation lookup that runs for each task, so no index on the assignee, the owner, or the roles can select the rows. Every inbox costs all open work, once for the count and once for the page.
+- **The role index cannot serve the inbox.** `IX_user_tasks_Roles` holds the roles as stored, and the inbox compares them in lowercase.
+- **Task management's time is one check.** It depends only on the definition and runs for each task.
+- **A node-execution page is slow when its filter and its order disagree.** PostgreSQL walks the index of the order and expects matches spread evenly, but the visits of a time window lie together. The statistics were current. The further back the window, the longer the walk, which is the `500` of 2026-11-26.
+- **The last-day probe measures nothing on a copied history.** The combined database's newest visit is of 2026-12-07, so the probe finds no row.
+- **The Worker's two slow statements lack one index.** No index starts with the due time of queued jobs. Their other parts already use the lease index.
+- **The 57 seconds could not be repeated.** The same count takes 0.25 s on today's combined database. That database has current statistics, 32,625 cancelled requests, and 30,000 newly parked ones, and the plan of 2026-11-26 was never captured. What holds is the first finding: with no path from the actor's own tasks, the cost is that of whichever plan PostgreSQL picks for all open work.
+- **Running instances are fast without a change.** The first page took 29 ms on the combined database and 42 ms on the open-task database. The statement is the one that took 6.3 seconds on 2026-11-26; that plan was not captured either.
+- **Claimed pool tasks cost extra, and no probe has one.** For each pool task that another user has claimed, the inbox parses the definition's flows to look for a claim-bypass flow. With 5,000 of the 50,000 Finance tasks claimed by another user, the count took about 60 ms longer. Listing the bypass nodes of all eight definitions once took 0.4 ms.
+
+**Prototypes.**
+
+| Prototype | Current statements | Prototype |
+| --- | ---: | ---: |
+| Inbox as one statement that selects the actor's candidates first: a manager with 1,500 tasks | 0.75 s and 0.80 s | 13–16 ms |
+| The same: the Finance pool of 50,000, first page and page 100 | 0.61 s and 0.62 s | 350–375 ms |
+| The same: an actor with no task, whose role no task has | 0.26 s | Under 1 ms |
+| Task management count with the role check once for each definition | 6.5 s | 0.39 s |
+| Worker wake-up, with an index on the due time of queued jobs | 66 ms | 0.09 ms |
+| Queue statistics' due jobs, with the same index | 80 ms | 0.03 ms |
+| Node-execution count and page from one filtered set, 1.25 million visits | 1.55 s and 9.1 s | 2.1 s |
+
+- **Two indexes the inbox prototype needed.** A GIN index on the lowercased roles of active, unassigned tasks, and an index on active, unassigned tasks without roles. Neither exists yet.
+- **Generic plans did as well as custom ones.** With `plan_cache_mode = force_generic_plan` the three inboxes took 352–358 ms, 13–14 ms, and under 1 ms.
+- **Where the pool's gain comes from.** Adding only the candidate selection to the current two statements gave the manager 29 ms for each, but left the Finance pool at 0.56 and 0.59 s. The pool gains from one statement in place of two, a delegation lookup over the actor's own grants, and ranking only the tasks of one-per-actor executions.
+- **A pool's time grows with the pool.** The Finance pool meets 500 ms with an exact total, at about 7 ms for each 1,000 pool tasks.
+- **The Worker statements were not rewritten.** The index alone was enough.
 
 ### History slows every transition
 
@@ -339,10 +395,12 @@ All six were answered on 2026-12-07; [phase 1 results](#phase-1-results-2026-12-
 
 Phase 2, each needed for its design:
 
-- **Why 57 seconds?** Step 1 answers it. What plan did the inbox statement run with on the combined database, and why did the planner not start from the actor's own tasks?
-- **Exact totals.** A decision. Inboxes, task management, and searches return an exact total today, and counting is much of their cost. Keep it, cap it, or make it optional? Any change is an API contract change.
-- **Searches that cannot finish.** A decision. Which limit applies, and what does the caller get: a `400` that asks for a narrower search, or a partial page?
-- **Role pools.** Raised on 2026-12-07. Selecting an actor's own tasks first narrows an assignee's or a claimant's inbox, but every task of a role pool matches by role. Can the Finance pool's first page of 50,000 meet 500 ms while its total stays exact, or does that target depend on the decision on exact totals?
+All four were answered on 2026-12-09; [phase 2 evidence](#phase-2-evidence-2026-12-09) has the measurements.
+
+- **Why 57 seconds?** Step 1 answers it. What plan did the inbox statement run with on the combined database, and why did the planner not start from the actor's own tasks? *Not answered, and no longer needed: the 57 seconds could not be repeated, and that plan was never captured. The planner cannot start from the actor's own tasks with the current statement, whatever the plan; the new statement selects them first through indexes.*
+- **Exact totals.** A decision. Inboxes, task management, and searches return an exact total today, and counting is much of their cost. Keep it, cap it, or make it optional? Any change is an API contract change. *Decided by the user: totals stay exact. Every target was reached in a prototype with an exact total.*
+- **Searches that cannot finish.** A decision. Which limit applies, and what does the caller get: a `400` that asks for a narrower search, or a partial page? *Decided by the user: a search that passes its limit, 15 seconds by default, returns `400` with the code `search_too_broad`.*
+- **Role pools.** Raised on 2026-12-07. Selecting an actor's own tasks first narrows an assignee's or a claimant's inbox, but every task of a role pool matches by role. Can the Finance pool's first page of 50,000 meet 500 ms while its total stays exact, or does that target depend on the decision on exact totals? *Answered: yes. A prototype returned the page and the exact total in 350–375 ms. The time grows with the pool, about 7 ms for each 1,000 tasks, so a pool of 500,000 would take about 3.5 seconds.*
 
 Phase 3, each needed for its design:
 
@@ -374,12 +432,12 @@ Each phase ends with its figures recorded on this page and in [Capacity planning
 
 ### Status by part
 
-Set on 2026-12-07. Only phase 1 is a plan that work can start from. The steps under the other phases are an outline, and each phase needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
+Set on 2026-12-07, and updated on 2026-12-09 when phase 2 was planned. Phase 1 is implemented, and phase 2 is a plan that work can start from. The steps under the other phases are an outline, and each of those phases needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
 
 | Part | Status | Before work starts |
 | --- | --- | --- |
 | Phase 1: quick fixes | Implemented | Implemented and measured on 2026-12-07 and 08; see its [results](#phase-1-results-2026-12-07). Two of its criteria are not met and pass to phase 2: inboxes on 250,000 open tasks take up to 1.35 s, not 1.2 s, and with prepared statements the inbox keeps generic plans, by the user's decision. |
-| Phase 2: reads at scale | Needs a design | The plans its step 1 captures, which can be taken while phase 1 measures on the same databases. The decisions on exact totals and on searches that cannot finish. Then a design that names each statement's new shape, each index and its migration, the documented search error, and the tests, with the cases of the comparison test listed. |
+| Phase 2: reads at scale | Planned | Planned on 2026-12-09: the plans are captured, both decisions are made, and the [plan](#phase-2-reads-at-scale-effort-m-to-l) names each statement's new shape, each index and its migration, the search error, and the tests. One thing needs the user's agreement before its first step: what to do with the test databases' timer jobs, which fall due on 2026-12-10. |
 | Phase 3: retention | Needs a design | Its step 1 measurement, and an answer to why a run removes one instance in a batch and at most 20 batches for a category. Then a design that names the new budget, what bounds it while work runs, the preview's statement, and the tests. |
 | Phases 4 to 6 | Not planned | Each is planned on its own after the first release, starting from its own measuring step. |
 | Webhook capture lookup | Needs a decision | The choice of fix and of when it ships. Its steps are otherwise complete. |
@@ -398,7 +456,7 @@ No phase is meant to change what a workflow does, what an API returns, or what a
 | 6. Smaller rows | Medium | Moving the snapshots out of `node_executions` needs a migration and changes what the node-activity pages read. | A migration with a backfill, the node-execution API tests, and a browser check of the Activity pages. |
 | Capture lookup | Medium | The function runs inside the commit of every captured transition. A mistake could record an event for the wrong subscriptions, miss one, or fail the commit. | The capture tests, a test that compares the old and the new function over generated subscriptions, and the whole-suite producer sweep. |
 
-What is verified so far: phase 1 is implemented and measured, with the full test suite passing on its defaults; see [phase 1 results](#phase-1-results-2026-12-07). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. No change of a later phase has been tried.
+What is verified so far: phase 1 is implemented and measured, with the full test suite passing on its defaults; see [phase 1 results](#phase-1-results-2026-12-07). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. Phase 2's statements and indexes were tried as prototypes in psql on 2026-12-09, see [phase 2 evidence](#phase-2-evidence-2026-12-09); they compared totals only, not membership, and no product code of phase 2 exists. No change of a later phase has been tried.
 
 ### Phase 1: quick fixes (effort S, one migration)
 
@@ -419,15 +477,136 @@ What is verified so far: phase 1 is implemented and measured, with the full test
 
 ### Phase 2: reads at scale (effort M to L)
 
-An outline, not yet a plan: [status by part](#status-by-part) lists what its design needs. No step may change who sees a task or an instance.
+Planned on 2026-12-09 from the [phase 2 evidence](#phase-2-evidence-2026-12-09), which replaces the outline's first step. No step may change who sees a task or an instance, or a total, an order, or a page.
 
-1. Capture the plans that ran. For the inbox count and page, task management, the running-instances search, and the node-execution search, record what each reads on the open-task, history, and combined databases, with real parameter values.
-2. Restructure the inbox statement so the actor's own conditions select the candidates first, through the indexes `user_tasks` already has: assignee, claimant, roles, and delegation. Join instances, evaluate visibility conditions, and rank one item per actor for those candidates only. Membership, total, order, and paging stay decided in PostgreSQL.
-3. Add the test that compares the old and the new inbox statements over generated data, and keep it while both builders exist.
-4. Give task management and task distribution the same treatment, and apply the decision on exact totals.
-5. Find what the running-instances search and the node-execution search read, and fix each with an index or a narrower statement. Return the documented error when a search passes its limit.
-6. Answer the Worker's wake-up query and its queue-lag statement from an index on the due time of queued jobs.
-7. Add a probe for an actor with no tasks to the load test. Rerun the probes on the three databases and the purchase run with inbox reads, and record them.
+#### Scope and decisions
+
+- **In scope.** The inbox statement, task management's count and page, the node-execution page, a time limit for searches with its error, one index for the Worker's polling, and the load test's probes.
+- **Decided by the user on 2026-12-09.** Totals stay exact. A search that passes its limit returns `400` with the code `search_too_broad`, and the limit is 15 seconds by default.
+- **Not in scope.**
+  - No response changes except the new `400`. The inbox keeps its offset paging.
+  - Wide variable searches are bounded, not made fast. The instance search by amount still reads every match; the deployment guide gets the `work_mem` finding.
+  - The instance list keeps its statements. Its probes meet their targets since phase 1.
+  - Task distribution keeps its statement unless step 9 measures its first page over one second. It joins the same tables as task management, but it has no check on the definition's JSON.
+  - The variable-filter compiler, the Worker's job picking (phase 4), and the existing `IX_user_tasks_Roles` stay as they are.
+
+#### Design
+
+**1. The inbox** (`ListInboxAsync` and `BuildInboxWhere` in [WorkflowRuntimeRepository.cs](../../Flowbit/src/Flowbit.Infrastructure/Repositories/WorkflowRuntimeRepository.cs)). One statement returns the total and the page. It keeps every condition of today's statement and adds a first stage that selects the actor's candidate tasks through indexes. Its stages, in order:
+
+- **`my_delegations`.** The grants the actor may use at the request's time, read once, with today's delegation conditions.
+- **`task_candidates`.** The union, without duplicates, of four selections of active tasks. Each writes the task status as a literal, so a generic plan can use the partial indexes.
+
+  | Selection | Condition | Index |
+  | --- | --- | --- |
+  | Assigned to the actor | `lower("Assignee") = lower(@user)` | `IX_user_tasks_AssigneeLower_Status_UpdatedAt_Id` |
+  | Unassigned, with a role of the actor | `"Assignee" IS NULL`, and the lowercased roles overlap the actor's | New: `IX_user_tasks_open_pool_roles` |
+  | Unassigned, without roles | `"Assignee" IS NULL AND cardinality("Roles") = 0` | New: `IX_user_tasks_open_pool_no_roles` |
+  | Owned by a delegator of the actor | `lower(COALESCE("Assignee", "ClaimedBy")) = lower("Delegator")` for a grant in `my_delegations` | `IX_user_tasks_Owner_Lower_Status_UpdatedAt_Id` |
+
+- **`base_candidates`.** Today's joins and today's whole `WHERE`, reading `task_candidates` in place of `user_tasks`. Two lookups change where they read, not what they test:
+  - The delegation lookup reads `my_delegations`, with the same match on the delegator and the workflow key and the same choice of the newest grant.
+  - The claim-bypass test reads a list of bypass nodes, built once from the definitions of the candidates that another user has claimed, with today's three flow conditions.
+- **The visibility stages.** Unchanged.
+- **`eligible`.** Tasks of executions without one item per actor pass without ranking. The others keep today's `ROW_NUMBER`, with the same partition and order.
+- **The result.** The total joined to the page's rows, so a page past the end still returns the total. The page's enrichment with variables and multi-instance counts is unchanged. With one statement, the count and the page no longer need the repeatable-read transaction.
+
+Why membership cannot change: every task today's statement returns is active, and it is assigned to the actor, or unassigned with no roles or with a role of the actor, or owned by a delegator whose grant the delegation lookup found. Each of these is one of the four selections. The selections are wider than today's conditions, never narrower, and today's `WHERE` then runs on the candidates unchanged. The comparison test checks this on generated data.
+
+**2. Task management** (`ListManageableUserTasksAsync`, same file). A first stage, `manageable_definitions`, computes two values for each definition version, with today's JSON expressions: whether the caller holds a `taskAssignmentRoles` role, and whether the caller holds a `taskRoleManagementRoles` role. The count and the page join it, and the task condition becomes "the task is active and the caller may assign, or the caller may manage roles". They stay two statements.
+
+- The check then runs once for each definition version in the database. Step 5 measures it with 2,000 versions. If it takes over 100 ms there, the two role lists should become columns of `workflow_definitions`; that is a migration with a backfill, so it goes to the user before it is added.
+
+**3. The node-execution page** (`SearchAsync` in [NodeExecutionQueryRepository.cs](../../Flowbit/src/Flowbit.Infrastructure/Repositories/NodeExecutionQueryRepository.cs)). The count is unchanged and runs first, as today. The page then depends on the total:
+
+- **At most 2,000,000 matches.** The page comes from a materialized set of the matching rows' ids and sort keys, sorted for the requested order. Its cost follows the matches, not the rows an index walk passes.
+- **More matches.** Today's statement. With that many matches a walk of the order's index finds a page soon, unless they all lie at the far end; the search limit bounds that case.
+- **The price.** A search under the threshold takes about twice its count's time. Step 6 records the node-execution probes before and after, and lowers the threshold if a probe that was fast becomes slower than its count.
+- `CustomPlanScope` stays around both statements.
+
+**4. The search limit.** A new `SearchReadScope` beside `CustomPlanScope` in `Flowbit.Infrastructure/Data` runs a read in a transaction with `SET LOCAL statement_timeout`, and sets the value back when the caller owns the transaction.
+
+- **Where.** Around the count and page statements of five reads: the inbox, task management, task distribution, the instance list, and the node-execution search. Each serves its `GET` list route and its `POST` search route. Page-bounded reads that follow, such as variables for the returned rows, stay outside.
+- **The error.** PostgreSQL cancels the statement with SQLSTATE `57014`. When that happens inside the scope and the caller has not cancelled the request, the scope throws `WorkflowSearchTooBroadException`. The error-mapping middleware in `Program.cs` answers `400` with `{"code":"search_too_broad","error":"The search did not finish within 15 seconds. Narrow it with more filters or a shorter time range, or try again."}` and logs a warning that names the route and the limit, never a filter value.
+- **The setting.** `WorkflowSearch:TimeoutSeconds`, a host setting of the API: 1 to 25, default 15. The API refuses to start when the limit is not below the connection string's `Command Timeout`, so PostgreSQL's limit always fires before the client's.
+- **Its cost.** One more round trip for each of these reads. The inbox is read before every task action, so step 7 measures the purchase rate with and without it. If the limit costs more than 2%, the inbox gets its limit from the command's timeout, which needs no round trip.
+
+**5. The Worker's polling.** One index, `IX_workflow_jobs_queued_due`, on the due time of queued and retrying jobs. `GetNextWakeAtAsync` and `GetQueueStatisticsAsync` keep their text; the prototype used the index with both as they are. Step 8 then lists every statement an idle Worker runs. Any other statement that averages over 5 ms gets an index or a narrower statement in this phase, and this page records it.
+
+#### Migrations
+
+Three, with no column change, so prepared statements keep working through them and a host needs no restart. As for every upgrade, the migrations run before the new API starts: the new inbox statement calls the new function. Each index is built with `CREATE INDEX CONCURRENTLY` outside a transaction, with the guard of `AddGatewayExecutionInstanceIndex` that drops an invalid index left by a build that stopped. `Down` drops what `Up` adds.
+
+| Migration | In a transaction | Adds |
+| --- | --- | --- |
+| `AddLowerTextArrayFunction` | Yes | `flowbit.lower_text_array(text[])`, `IMMUTABLE` and `PARALLEL SAFE`: the array with each element in lowercase. |
+| `AddInboxPoolIndexes` | No | `IX_user_tasks_open_pool_roles`: GIN on `flowbit.lower_text_array("Roles")` where `"Status" = 'active' AND "Assignee" IS NULL`. `IX_user_tasks_open_pool_no_roles`: on `("UpdatedAt" DESC, "Id" DESC)` where `"Status" = 'active' AND "Assignee" IS NULL AND cardinality("Roles") = 0`. |
+| `AddQueuedJobDueIndex` | No | `IX_workflow_jobs_queued_due`: on `("DueAt", "Id")` where `"Status" IN ('queued', 'retry')`. |
+
+- The function compares as today's statement does: `lower()` on each stored role against the roles the API lowercases.
+- An index goes into `AppDbContext` where EF can express it, and into raw SQL otherwise, as the existing lowercase indexes of `user_tasks` are. The model snapshot must show no pending change.
+
+#### API and Flowbit.Ui
+
+- **API.** The list and search routes of the inbox, task management, task distribution, instances, and node executions can answer `400` with the code `search_too_broad`. Nothing else in any request or response changes.
+- **Flowbit.Ui.** No code change is expected: the five search pages show an API error's message. Step 9 checks each page in a real browser.
+
+#### Tests
+
+- **Inbox comparison** (new, against PostgreSQL). The test project keeps today's count and page statements, copied as they are, as a reference. For every generated actor, filter, sort, and page, it compares the reference's total and ordered task ids, with each row's delegation id and represented owner, against the new statement's. Rows are inserted directly, so the test also covers combinations the engine never produces; that is intended, because it compares two statements. The reference stays until the next change of an inbox rule, which retires it. Its cases:
+  - **Roles:** a task with none, one, and several; a role whose letter case differs from the actor's; an actor with no roles and with many.
+  - **Assignment:** to the actor in another letter case, to another user, to nobody; `RequiresAssignment` with and without an assignee; assigned to the actor, who lacks the task's role.
+  - **Claims:** unclaimed; claimed by the actor; claimed by another user with and without `RequiresClaim`; claimed by another user where a selectable, non-default flow has `canActWithoutClaim`, and where only a default or an engine-only flow has it.
+  - **Delegation:** a grant from the assignee and from the claimant; a grant for another workflow key; revoked, not yet valid, expired, awaiting acceptance, and rejected grants; two grants from one delegator, where the newest decides the delegation id; a delegator whose letter case differs from the owner's; a task the actor reaches both directly and through a grant.
+  - **One item per actor:** several open items of one execution; the actor has completed one; the represented owner has completed one; the representative's order, which is assigned first, then claimed, then newest; executions without the option.
+  - **Visibility conditions:** none, true, false, a missing variable, a condition on `sys.user` and on `sys.actingFor`, and a shared-variable alias.
+  - **State:** an active task of a completed or cancelled instance; pending, completed, and cancelled tasks.
+  - **Filters:** instance id, workflow id, workflow key, business key, node id, node external id, each due status alone and combined, due range, priority range, a variable filter with `$eq`, `$gte`, `$or`, and `$not`, and combinations of these.
+  - **Sorts:** each of the eight fields in both directions, two and three keys, tasks without a due time or priority last, and equal keys decided by the task id.
+  - **Pages:** the first, a middle, a partial last, and one past the end, which still returns the total; page sizes 1 and 200.
+- **Task management comparison** (new). The same method over definitions whose `taskAssignmentRoles` or `taskRoleManagementRoles` hold the caller's role, both, or neither, and a missing or non-array value; task statuses `active`, `pending`, and `open`; an inactive token; a finished multi-instance execution; each filter and ownership kind.
+- **Node-execution page** (new). The sorted-set page and today's page return the same rows in the same order for each sort, filter group, and page, with the threshold forced to each side.
+- **Search limit** (new). For each of the five reads, a test holds an `ACCESS EXCLUSIVE` lock on a table the read uses, with the limit at 1 second, and expects `400` with the code, a warning without filter values, and a working connection afterwards. A cancelled request is not reported as a too-broad search. The scope sets the limit back inside a caller's transaction. Startup refuses a limit that is not below the command timeout, and values outside 1 to 25.
+- **Migrations** (new). Each index is valid after `Up`, an invalid one is rebuilt, and `Down` removes it. `lower_text_array` returns an empty array for an empty one and lowercases each element.
+- **Existing suites.** The inbox, task-management, task-distribution, instance-list, node-execution, and Worker lease tests, the full suite, and both browser suites.
+
+#### Documentation
+
+- [API reference](../api-guide.md): the `400` and its code on the ten routes, and the limit.
+- [Developer guide](../developer-guide.md): how a client should answer `search_too_broad`.
+- [Deployment](../deployment.md): `WorkflowSearch:TimeoutSeconds`, the three migrations in the upgrade notes, the `work_mem` finding for wide variable searches, and the new figures in capacity planning.
+- [Database schema reference](../database-schema.md): the function and the three indexes.
+- [Flowbit.Ui guide](../ui-guide.md): what a search page shows when a search is too broad.
+- [Runtime reference](../../Flowbit/README.md) and `AGENTS.md`: the inbox statement's two stages and why its `WHERE` stays whole, the search scope, and the polling index.
+- The load test's [README](../../Flowbit/tools/LifecycleLoadTest/README.md): the new options and probes.
+- This page: the results, and each criterion checked or explained.
+
+#### Steps
+
+1. **Settle the test data, then measure the baselines.** The open-task database has 150,000 queued timer jobs and the combined database 30,000, all due on 2026-12-10 at 17:00 UTC. A Worker started on either database after that fires them, and the criterion on polling needs them queued and not due. The user chooses: move those due times forward in both databases, or rebuild the open-task database when it is needed. Then, at the current commit, record the probes on the three databases with 30 repeats, three purchase runs on a small database, three purchase runs with inbox reads on the open-task database, and an idle Worker's statements.
+2. **Write the comparison tests first.** They pass against today's statements on both sides, which shows the generated data reaches every case in the list.
+3. **Add the three migrations**, with their tests.
+4. **Change the inbox statement.** Run the comparison test and the inbox tests, then the inbox probes with preparation on and off.
+5. **Change task management's statements.** Run its comparison test, then its probe and the check with 2,000 definition versions.
+6. **Change the node-execution page.** Run its test, then the node-execution probes and a window of at least 1.2 million visits in the middle of the history and at its old end.
+7. **Add the search limit, its error, and its setting.** Run its tests, then the purchase runs with and without the limit.
+8. **Measure the Worker's polling** on the open-task database: reset `pg_stat_statements`, run an idle Worker for five minutes, and list its statements.
+9. **Extend the load test and measure every criterion.**
+   - New probes: an actor with no tasks, and a Finance inbox whose pool tasks other users have claimed. The second needs a new `--park-at budget-claimed`, which parks at the budget check and claims each Finance task.
+   - A new option that sets the node-execution probe's completed window, because the last day is empty on a copied history.
+   - Task distribution's first page, timed with its statements in psql, because the showcase has no distribution credentials.
+   - The full suite and both browser suites. In a real browser, each of the five search pages with a search that passes a 1-second limit while a table lock is held.
+10. **Update the documentation** listed above, and record the results on this page and in [capacity planning](../deployment.md#capacity-planning).
+
+Steps 4 to 8 do not depend on each other and can land one at a time, each with its measurement.
+
+#### Risks of this design
+
+- **A selection misses a kind of task.** Then a task disappears from an inbox. The argument above, the comparison test, and the existing inbox tests contain it; any new way to own a task must add a selection.
+- **Two more indexes on `user_tasks` and one on `workflow_jobs`.** Every pool task and every queued job maintains them. The purchase runs of step 9 and a Worker run with 300 timer users show the cost.
+- **A busy database answers "too broad".** A search that would finish on an idle database can pass the limit under load. The message says to try again, the warning tells an operator, and the limit is a setting.
+- **The threshold of the node-execution page.** A page that was fast can come to cost as much as its count. Step 6 measures it.
+- **Many definition versions.** Task management's check runs once for each version. Step 5 measures 2,000.
 
 ### Phase 3: retention that keeps up (effort M)
 
