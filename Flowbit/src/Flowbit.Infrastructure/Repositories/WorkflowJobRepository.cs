@@ -2636,7 +2636,10 @@ public sealed class WorkflowJobRepository(
                 FROM flowbit.workflow_jobs AS j
                 WHERE j."QueueClass" = @queue_class
                   AND j."Status" IN ('queued', 'retry')
-                  AND j."DueAt" <= clock_timestamp()
+                  -- The clock is read once for the statement: PostgreSQL never bounds an index
+                  -- scan with clock_timestamp() itself, so with many future jobs each poll read
+                  -- them all (PERF-01).
+                  AND j."DueAt" <= (SELECT clock_timestamp())
                   AND j."AttemptCount" < j."MaxAttempts"
                   AND (@signal_shares_allowed
                        OR j."Kind" <> 'signalBroadcastDeliver'

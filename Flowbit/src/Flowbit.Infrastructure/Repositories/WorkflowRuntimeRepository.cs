@@ -18,10 +18,15 @@ namespace Flowbit.Infrastructure.Repositories;
 public sealed partial class WorkflowRuntimeRepository(
     AppDbContext dbContext,
     IInstanceVariableMutationTracker? variableMutationTracker = null,
-    IBusinessCalendarResolver? businessCalendars = null)
+    IBusinessCalendarResolver? businessCalendars = null,
+    WorkflowSearchOptions? searchOptions = null)
     : IWorkflowRuntimeRepository, IWorkflowInstanceQueryRepository
 {
     private readonly HashSet<long> loadedSequenceFlowSummaryInstances = [];
+
+    // The time limit of the inbox, task-management, task-distribution, and instance-list
+    // searches (PERF-01); hosts register theirs, and tests that build the repository get the default.
+    private WorkflowSearchOptions SearchOptions { get; } = searchOptions ?? new WorkflowSearchOptions();
 
     public async Task<WorkflowInstanceRecord> AddInstanceAsync(
         long workflowDefinitionId,
@@ -148,18 +153,6 @@ public sealed partial class WorkflowRuntimeRepository(
             activeNodeOnly: activeNodeOnly);
         VariableFilterSqlCompiler.Append(where, args, variableFilter, "w.\"Id\"");
 
-        var totalCount = await dbContext.Database
-            .SqlQueryRaw<long>(
-                $"""
-                 SELECT COUNT(*) AS "Value"
-                 FROM flowbit.workflow_instances AS w
-                 INNER JOIN flowbit.workflow_definitions AS d
-                    ON d."Id" = w."WorkflowDefinitionId"
-                 {where}
-                 """,
-                BuildParameters(args))
-            .SingleAsync(cancellationToken);
-
         var pageWhere = new StringBuilder(where.ToString());
         var pageArgs = new List<(string Name, object Value)>(args);
         if (!string.IsNullOrWhiteSpace(cursor))
@@ -180,20 +173,35 @@ public sealed partial class WorkflowRuntimeRepository(
         }
         pageArgs.Add(("take", pageSize + 1));
         var orderBy = BuildInstanceOrderBy(normalizedSort);
-        var entities = await dbContext.WorkflowInstances
-            .FromSqlRaw(
-                $"""
-                 SELECT w.*
-                 FROM flowbit.workflow_instances AS w
-                 INNER JOIN flowbit.workflow_definitions AS d
-                    ON d."Id" = w."WorkflowDefinitionId"
-                 {pageWhere}
-                 ORDER BY {orderBy}
-                 LIMIT @take
-                 """,
-                BuildParameters(pageArgs))
-            .AsNoTracking()
-            .ToListAsync(cancellationToken);
+        var (totalCount, entities) = await SearchReadScope.RunAsync(dbContext, SearchOptions, async ct =>
+        {
+            var count = await dbContext.Database
+                .SqlQueryRaw<long>(
+                    $"""
+                     SELECT COUNT(*) AS "Value"
+                     FROM flowbit.workflow_instances AS w
+                     INNER JOIN flowbit.workflow_definitions AS d
+                        ON d."Id" = w."WorkflowDefinitionId"
+                     {where}
+                     """,
+                    BuildParameters(args))
+                .SingleAsync(ct);
+            var pageEntities = await dbContext.WorkflowInstances
+                .FromSqlRaw(
+                    $"""
+                     SELECT w.*
+                     FROM flowbit.workflow_instances AS w
+                     INNER JOIN flowbit.workflow_definitions AS d
+                        ON d."Id" = w."WorkflowDefinitionId"
+                     {pageWhere}
+                     ORDER BY {orderBy}
+                     LIMIT @take
+                     """,
+                    BuildParameters(pageArgs))
+                .AsNoTracking()
+                .ToListAsync(ct);
+            return (count, pageEntities);
+        }, cancellationToken);
 
         var hasMore = entities.Count > pageSize;
         if (hasMore)
@@ -234,9 +242,6 @@ public sealed partial class WorkflowRuntimeRepository(
         InboxDueAndPriorityCriteria? dueAndPriority = null)
     {
         ArgumentNullException.ThrowIfNull(visibilityContext);
-        var user = visibilityContext.User;
-        var roles = visibilityContext.Roles;
-        var asOf = visibilityContext.AsOf;
         // Roles are matched case-insensitively (mirrors the in-memory role check),
         // so compare lower-cased node roles against lower-cased actor roles.
         var (where, args) = BuildInboxWhere(
@@ -244,8 +249,119 @@ public sealed partial class WorkflowRuntimeRepository(
             nodeId, nodeExternalId, variableFilter, dueAndPriority);
         var eligibleOrderBy = BuildInboxOrderBy(sort, "e");
         var pageOrderBy = BuildInboxOrderBy(sort, "page");
+        // PERF-01 phase 2. task_candidates selects, through indexes, every active task the actor
+        // could see: assigned to the actor, unassigned with one of the actor's roles or with no
+        // role, or owned by a user who delegated to the actor. Today's whole WHERE then runs on
+        // those candidates in base_candidates, unchanged, so the candidates may be wider than
+        // the result but never narrower. A new way to own a task must add a selection here.
+        // Each selection writes the task status as a literal, so a generic plan can use the
+        // partial indexes. The selections are disjoint, the delegated one leaving out what the
+        // others hold, so UNION ALL needs no de-duplication, which spilled to disk on a pool of
+        // 50,000. The delegation lookup joins each delegator's newest grant, chosen once, and the
+        // claim-bypass test reads a list of nodes built once (newest_grants, bypass_nodes),
+        // instead of running for each task.
+        const string candidateColumns = """
+            ut."Id", ut."InstanceId", ut."MultiInstanceExecutionId", ut."InboxVisibilityConditionId",
+                   ut."Status", ut."Roles", ut."Assignee", ut."ClaimedBy", ut."RequiresClaim",
+                   ut."RequiresAssignment", ut."NodeId", ut."NodeName", ut."NodeExternalId",
+                   ut."CreatedAt", ut."UpdatedAt", ut."DueAt", ut."Priority"
+            """;
+        // A filter on the instance or its business key narrows every selection too, so such an
+        // inbox, which every task action reads to find its task, starts from that instance rather
+        // than from a whole role pool. The WHERE applies both filters again with the parameters
+        // BuildInboxWhere bound.
+        var candidateFilter = new StringBuilder();
+        var keyedInstances = string.Empty;
+        if (instanceId is not null)
+        {
+            candidateFilter.Append(" AND ut.\"InstanceId\" = @instanceId");
+        }
+
+        if (!string.IsNullOrWhiteSpace(businessKey))
+        {
+            // Read once for the four selections; no index leads with the business key alone.
+            keyedInstances = """
+                keyed_instances AS MATERIALIZED (
+                    SELECT keyed."Id" FROM flowbit.workflow_instances keyed WHERE keyed."BusinessKey" = @businessKey
+                ),
+                """;
+            candidateFilter.Append(" AND ut.\"InstanceId\" IN (SELECT keyed_instances.\"Id\" FROM keyed_instances)");
+        }
         var eligibleCte = $"""
-            WITH base_candidates AS MATERIALIZED (
+            WITH my_delegations AS MATERIALIZED (
+                SELECT d."Id", d."Delegator", d."WorkflowKey", d."ValidFrom"
+                FROM flowbit.user_delegations d
+                WHERE d."Delegate" = @user
+                  AND d."RevokedAt" IS NULL
+                  AND d."ValidFrom" <= @delegationAsOf
+                  AND @delegationAsOf < d."ValidUntil"
+                  AND d."AcceptanceState" IN ('notRequired', 'accepted')
+            ),
+            newest_grants AS MATERIALIZED (
+                SELECT DISTINCT ON (grant_row."Delegator", grant_row."WorkflowKey")
+                       grant_row."Id", grant_row."Delegator", grant_row."WorkflowKey"
+                FROM my_delegations grant_row
+                ORDER BY grant_row."Delegator", grant_row."WorkflowKey",
+                         grant_row."ValidFrom" DESC, grant_row."Id" DESC
+            ),
+            {keyedInstances}
+            task_candidates AS MATERIALIZED (
+                SELECT {candidateColumns}
+                FROM flowbit.user_tasks ut
+                WHERE ut."Status" = 'active'
+                  AND ut."Assignee" IS NOT NULL
+                  AND lower(ut."Assignee") = lower(@user){candidateFilter}
+                UNION ALL
+                SELECT {candidateColumns}
+                FROM flowbit.user_tasks ut
+                WHERE ut."Status" = 'active'
+                  AND ut."Assignee" IS NULL
+                  AND flowbit.lower_text_array(ut."Roles") && @lowerRoles{candidateFilter}
+                UNION ALL
+                -- No role, so never in the selection above.
+                SELECT {candidateColumns}
+                FROM flowbit.user_tasks ut
+                WHERE ut."Status" = 'active'
+                  AND ut."Assignee" IS NULL
+                  AND cardinality(ut."Roles") = 0{candidateFilter}
+                UNION ALL
+                -- A task has one owner, so it meets at most one delegator.
+                SELECT {candidateColumns}
+                FROM (SELECT DISTINCT lower(grant_row."Delegator") AS "Owner" FROM my_delegations grant_row) delegator
+                JOIN flowbit.user_tasks ut
+                  ON lower(COALESCE(ut."Assignee", ut."ClaimedBy")) = delegator."Owner"
+                WHERE ut."Status" = 'active'
+                  AND (ut."Assignee" IS NOT NULL OR ut."ClaimedBy" IS NOT NULL)
+                  AND NOT COALESCE(ut."Assignee" IS NOT NULL AND lower(ut."Assignee") = lower(@user), FALSE)
+                  AND NOT COALESCE(ut."Assignee" IS NULL
+                                   AND (cardinality(ut."Roles") = 0
+                                        OR flowbit.lower_text_array(ut."Roles") && @lowerRoles), FALSE){candidateFilter}
+            ),
+            bypass_nodes AS MATERIALIZED (
+                SELECT DISTINCT wd."Id" AS "WorkflowDefinitionId",
+                       (bypass_flow->>'sourceRef')::integer AS "NodeId"
+                FROM (
+                    SELECT DISTINCT claimed_instance."WorkflowDefinitionId"
+                    FROM task_candidates claimed
+                    JOIN flowbit.workflow_instances claimed_instance
+                      ON claimed_instance."Id" = claimed."InstanceId"
+                    WHERE claimed."Assignee" IS NULL
+                      AND claimed."RequiresClaim"
+                      AND claimed."ClaimedBy" IS NOT NULL
+                      AND lower(claimed."ClaimedBy") <> lower(@user)
+                ) claimed_definition
+                JOIN flowbit.workflow_definitions wd ON wd."Id" = claimed_definition."WorkflowDefinitionId"
+                CROSS JOIN LATERAL jsonb_array_elements(
+                    CASE
+                        WHEN jsonb_typeof(wd."Definition"->'sequenceFlows') = 'array'
+                        THEN wd."Definition"->'sequenceFlows'
+                        ELSE '[]'::jsonb
+                    END) AS bypass_flow
+                WHERE COALESCE((bypass_flow->>'isSelectable')::boolean, TRUE)
+                  AND NOT COALESCE((bypass_flow->>'isDefault')::boolean, FALSE)
+                  AND COALESCE((bypass_flow->>'canActWithoutClaim')::boolean, FALSE)
+            ),
+            base_candidates AS MATERIALIZED (
                 SELECT ut."Id",
                        ut."InstanceId",
                        ut."MultiInstanceExecutionId",
@@ -265,23 +381,13 @@ public sealed partial class WorkflowRuntimeRepository(
                        wd."Name" AS "WorkflowName",
                        ut."NodeId",
                        ut."NodeName"
-                FROM flowbit.user_tasks ut
+                FROM task_candidates ut
                 JOIN flowbit.workflow_instances w ON ut."InstanceId" = w."Id"
                 JOIN flowbit.workflow_definitions wd ON w."WorkflowDefinitionId" = wd."Id"
                 LEFT JOIN flowbit.multi_instance_executions mie ON mie."Id" = ut."MultiInstanceExecutionId"
-                LEFT JOIN LATERAL (
-                    SELECT d."Id", d."Delegator"
-                    FROM flowbit.user_delegations d
-                    WHERE d."Delegate" = @user
-                      AND d."Delegator" = COALESCE(ut."Assignee", ut."ClaimedBy")
-                      AND d."WorkflowKey" = w."WorkflowKey"
-                      AND d."RevokedAt" IS NULL
-                      AND d."ValidFrom" <= @delegationAsOf
-                      AND @delegationAsOf < d."ValidUntil"
-                      AND d."AcceptanceState" IN ('notRequired', 'accepted')
-                    ORDER BY d."ValidFrom" DESC, d."Id" DESC
-                    LIMIT 1
-                ) delegation ON TRUE
+                LEFT JOIN newest_grants delegation
+                       ON delegation."Delegator" = COALESCE(ut."Assignee", ut."ClaimedBy")
+                      AND delegation."WorkflowKey" = w."WorkflowKey"
                 {where}
             ),
             {InboxVisibilityEvaluationCtes},
@@ -297,7 +403,8 @@ public sealed partial class WorkflowRuntimeRepository(
                           AND lower(visible."ActingFor") IS NOT DISTINCT FROM lower(candidate."ActingFor")
                    )
             ),
-            eligible AS (
+            eligible AS MATERIALIZED (
+                -- A task of an execution without one item per actor is its own representative.
                 SELECT candidate."Id",
                        candidate."InstanceId",
                        candidate."MultiInstanceExecutionId",
@@ -308,57 +415,45 @@ public sealed partial class WorkflowRuntimeRepository(
                        candidate."InstanceCreatedAt",
                        candidate."InstanceUpdatedAt",
                        candidate."DueAt",
-                       candidate."Priority",
-                       ROW_NUMBER() OVER (
-                           PARTITION BY CASE
-                               WHEN candidate."OnePerActor" THEN candidate."MultiInstanceExecutionId"
-                               ELSE -candidate."Id"
-                           END,
-                           CASE
-                               WHEN candidate."OnePerActor"
-                               THEN lower(COALESCE(candidate."ActingFor", @user))
-                               ELSE ''
-                           END
-                           ORDER BY
-                               CASE
-                                   WHEN candidate."OnePerActor"
-                                        AND lower(candidate."Assignee") =
-                                            lower(COALESCE(candidate."ActingFor", @user)) THEN 0
-                                   WHEN candidate."OnePerActor"
-                                        AND lower(candidate."ClaimedBy") =
-                                            lower(COALESCE(candidate."ActingFor", @user)) THEN 1
-                                   ELSE 2
-                               END,
-                               candidate."TaskUpdatedAt" DESC,
-                               candidate."Id" DESC
-                       ) AS inbox_rank
+                       candidate."Priority"
                 FROM visible_candidates candidate
+                WHERE NOT candidate."OnePerActor"
+                UNION ALL
+                -- One item per actor: one representative for each execution and represented
+                -- actor, assigned first, then claimed, then the newest.
+                SELECT ranked."Id",
+                       ranked."InstanceId",
+                       ranked."MultiInstanceExecutionId",
+                       ranked."DelegationId",
+                       ranked."ActingFor",
+                       ranked."TaskCreatedAt",
+                       ranked."TaskUpdatedAt",
+                       ranked."InstanceCreatedAt",
+                       ranked."InstanceUpdatedAt",
+                       ranked."DueAt",
+                       ranked."Priority"
+                FROM (
+                    SELECT candidate.*,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY candidate."MultiInstanceExecutionId",
+                                            lower(COALESCE(candidate."ActingFor", @user))
+                               ORDER BY
+                                   CASE
+                                       WHEN lower(candidate."Assignee") =
+                                            lower(COALESCE(candidate."ActingFor", @user)) THEN 0
+                                       WHEN lower(candidate."ClaimedBy") =
+                                            lower(COALESCE(candidate."ActingFor", @user)) THEN 1
+                                       ELSE 2
+                                   END,
+                                   candidate."TaskUpdatedAt" DESC,
+                                   candidate."Id" DESC
+                           ) AS inbox_rank
+                    FROM visible_candidates candidate
+                    WHERE candidate."OnePerActor"
+                ) ranked
+                WHERE ranked.inbox_rank = 1
             )
             """;
-
-        var ownsTransaction = dbContext.Database.CurrentTransaction is null;
-        await using var ownedTransaction = ownsTransaction
-            ? await dbContext.Database.BeginTransactionAsync(
-                IsolationLevel.RepeatableRead,
-                cancellationToken)
-            : null;
-
-        var totalCount = await dbContext.Database
-            .SqlQueryRaw<long>(
-                $"{eligibleCte} SELECT COUNT(*) AS \"Value\" FROM eligible WHERE inbox_rank = 1",
-                BuildParameters(args))
-            .SingleAsync(cancellationToken);
-
-        // There cannot be a page when the authoritative eligible count is zero,
-        // so avoid issuing the projection query for an empty inbox.
-        if (totalCount == 0)
-        {
-            if (ownedTransaction is not null)
-            {
-                await ownedTransaction.CommitAsync(cancellationToken);
-            }
-            return new PagedResult<InboxListItem>([], page, pageSize, totalCount);
-        }
 
         var skip = (page - 1) * pageSize;
         var pageArgs = new List<(string Name, object Value)>(args)
@@ -368,10 +463,18 @@ public sealed partial class WorkflowRuntimeRepository(
             ("take", pageSize),
             ("skip", skip)
         };
-        var rows = await dbContext.Database
+        // One statement returns the total and the page, so they read one snapshot without a
+        // repeatable-read transaction. The total is joined to the page's rows: a page past the
+        // end still returns one row, which carries the total and no task. The page's variables
+        // and multi-instance counts are materialized so each is computed once: a generic plan
+        // otherwise aggregated them again for every row of the page.
+        var rows = await SearchReadScope.RunAsync(dbContext, SearchOptions, ct => dbContext.Database
             .SqlQueryRaw<InboxPageRow>(
                 $"""
                 {eligibleCte},
+                inbox_total AS (
+                    SELECT COUNT(*) AS "TotalCount" FROM eligible
+                ),
                 page_task_ids AS MATERIALIZED (
                     SELECT e."Id", e."InstanceId", e."MultiInstanceExecutionId",
                            e."DelegationId", e."ActingFor",
@@ -379,7 +482,6 @@ public sealed partial class WorkflowRuntimeRepository(
                            e."InstanceCreatedAt", e."InstanceUpdatedAt",
                            e."DueAt", e."Priority"
                     FROM eligible e
-                    WHERE e.inbox_rank = 1
                     ORDER BY {eligibleOrderBy}
                     LIMIT @take OFFSET @skip
                 ),
@@ -387,7 +489,7 @@ public sealed partial class WorkflowRuntimeRepository(
                     SELECT DISTINCT page."InstanceId"
                     FROM page_task_ids page
                 ),
-                variable_values AS (
+                variable_values AS MATERIALIZED (
                     SELECT v."InstanceId",
                            jsonb_object_agg(v."VariableName", v."ValueJson") AS "VariablesJson"
                     FROM flowbit.instance_variable_current_values v
@@ -399,7 +501,7 @@ public sealed partial class WorkflowRuntimeRepository(
                     FROM page_task_ids page
                     WHERE page."MultiInstanceExecutionId" IS NOT NULL
                 ),
-                mi_task_counts AS (
+                mi_task_counts AS MATERIALIZED (
                     SELECT task."MultiInstanceExecutionId" AS "ExecutionId",
                            (COUNT(*) FILTER (WHERE task."Status" = @activeTask))::integer AS "ActiveCount",
                            (COUNT(*) FILTER (WHERE task."Status" = @pendingTask))::integer AS "PendingCount",
@@ -409,7 +511,7 @@ public sealed partial class WorkflowRuntimeRepository(
                       ON page."ExecutionId" = task."MultiInstanceExecutionId"
                     GROUP BY task."MultiInstanceExecutionId"
                 ),
-                mi_flow_counts AS (
+                mi_flow_counts AS MATERIALIZED (
                     SELECT flow."ExecutionId",
                            jsonb_object_agg(
                                flow."FlowId"::text,
@@ -419,7 +521,8 @@ public sealed partial class WorkflowRuntimeRepository(
                     JOIN page_executions page ON page."ExecutionId" = flow."ExecutionId"
                     GROUP BY flow."ExecutionId"
                 )
-                SELECT w."Id" AS "InstanceId",
+                SELECT inbox_total."TotalCount" AS "TotalCount",
+                       w."Id" AS "InstanceId",
                        wd."Id" AS "WorkflowId",
                        w."WorkflowDefinitionId" AS "WorkflowDefinitionId",
                        wd."Name" AS "WorkflowName",
@@ -473,28 +576,31 @@ public sealed partial class WorkflowRuntimeRepository(
                        COALESCE(task_counts."PendingCount", 0) AS "MiPendingTaskCount",
                        COALESCE(task_counts."CancelledCount", 0) AS "MiCancelledTaskCount",
                        COALESCE(flow_counts."FlowCountsJson", jsonb_build_object())::text AS "MiFlowCountsJson"
-                FROM page_task_ids page
-                JOIN flowbit.user_tasks ut ON ut."Id" = page."Id"
-                JOIN flowbit.workflow_instances w ON w."Id" = ut."InstanceId"
-                JOIN flowbit.workflow_definitions wd ON wd."Id" = w."WorkflowDefinitionId"
-                JOIN flowbit.execution_tokens token ON token."Id" = ut."TokenId"
-                LEFT JOIN variable_values values ON values."InstanceId" = w."Id"
-                LEFT JOIN flowbit.multi_instance_executions mie
-                       ON mie."Id" = ut."MultiInstanceExecutionId"
-                LEFT JOIN mi_task_counts task_counts
-                       ON task_counts."ExecutionId" = mie."Id"
-                LEFT JOIN mi_flow_counts flow_counts
-                       ON flow_counts."ExecutionId" = mie."Id"
+                FROM inbox_total
+                LEFT JOIN (
+                    page_task_ids page
+                    JOIN flowbit.user_tasks ut ON ut."Id" = page."Id"
+                    JOIN flowbit.workflow_instances w ON w."Id" = ut."InstanceId"
+                    JOIN flowbit.workflow_definitions wd ON wd."Id" = w."WorkflowDefinitionId"
+                    JOIN flowbit.execution_tokens token ON token."Id" = ut."TokenId"
+                    LEFT JOIN variable_values values ON values."InstanceId" = w."Id"
+                    LEFT JOIN flowbit.multi_instance_executions mie
+                           ON mie."Id" = ut."MultiInstanceExecutionId"
+                    LEFT JOIN mi_task_counts task_counts
+                           ON task_counts."ExecutionId" = mie."Id"
+                    LEFT JOIN mi_flow_counts flow_counts
+                           ON flow_counts."ExecutionId" = mie."Id"
+                ) ON TRUE
                 ORDER BY {pageOrderBy}
                 """,
                 BuildParameters(pageArgs))
-            .ToListAsync(cancellationToken);
+            .ToListAsync(ct), cancellationToken);
 
-        var items = rows.Select(ToInboxListItem).ToList();
-        if (ownedTransaction is not null)
-        {
-            await ownedTransaction.CommitAsync(cancellationToken);
-        }
+        var totalCount = rows.Count > 0 ? rows[0].TotalCount : 0;
+        var items = rows
+            .Where(row => row.UserTaskId is not null)
+            .Select(ToInboxListItem)
+            .ToList();
         return new PagedResult<InboxListItem>(items, page, pageSize, totalCount);
     }
 
@@ -530,29 +636,50 @@ public sealed partial class WorkflowRuntimeRepository(
             .Select(role => role.Trim().ToLowerInvariant())
             .Distinct()
             .ToArray();
+        // The caller may assign a version's active tasks when it holds one of its
+        // taskAssignmentRoles, and manage the roles of its active and pending tasks when it holds
+        // one of its taskRoleManagementRoles. Both depend only on the version, so the first stage
+        // decides them once for each version (PERF-01) instead of once for each task, and keeps
+        // only the versions where either holds.
+        const string manageableDefinitions = """
+            WITH manageable_definitions AS MATERIALIZED (
+                SELECT decided."Id", decided."CanAssign", decided."CanManageRoles"
+                FROM (
+                    SELECT d."Id",
+                           EXISTS (
+                               SELECT 1
+                               FROM jsonb_array_elements_text(
+                                   CASE
+                                       WHEN jsonb_typeof(d."Definition" -> 'taskAssignmentRoles') = 'array'
+                                       THEN d."Definition" -> 'taskAssignmentRoles'
+                                       ELSE '[]'::jsonb
+                                   END) AS manager_role
+                               WHERE lower(manager_role) = ANY(@lowerManagerRoles)
+                           ) AS "CanAssign",
+                           EXISTS (
+                               SELECT 1
+                               FROM jsonb_array_elements_text(CASE
+                                       WHEN jsonb_typeof(d."Definition" -> 'taskRoleManagementRoles') = 'array'
+                                       THEN d."Definition" -> 'taskRoleManagementRoles'
+                                       ELSE '[]'::jsonb
+                                   END) AS manager_role
+                               WHERE lower(manager_role) = ANY(@lowerManagerRoles)
+                           ) AS "CanManageRoles"
+                    FROM flowbit.workflow_definitions d
+                ) decided
+                WHERE decided."CanAssign" OR decided."CanManageRoles"
+            )
+            """;
+        // An item of a multi-instance task counts only while its execution is active. The test
+        // names the task's own column: the foreign key makes it equal to mie."Id" IS NULL, but
+        // PostgreSQL estimated that from the execution table, as almost no row, and so joined
+        // 250,000 open tasks to their instances one at a time (PERF-01). Task distribution too.
         var where = new StringBuilder("""
             WHERE w."Status" = @runningInstance
               AND ut."Status" = ANY(@taskStatuses)
               AND token."Status" = @activeToken
-              AND (mie."Id" IS NULL OR mie."Status" = @activeExecution)
-              AND ((ut."Status" = 'active' AND EXISTS (
-                    SELECT 1
-                    FROM jsonb_array_elements_text(
-                        CASE
-                            WHEN jsonb_typeof(d."Definition" -> 'taskAssignmentRoles') = 'array'
-                            THEN d."Definition" -> 'taskAssignmentRoles'
-                            ELSE '[]'::jsonb
-                        END) AS manager_role
-                    WHERE lower(manager_role) = ANY(@lowerManagerRoles)
-                  )) OR EXISTS (
-                    SELECT 1
-                    FROM jsonb_array_elements_text(CASE
-                            WHEN jsonb_typeof(d."Definition" -> 'taskRoleManagementRoles') = 'array'
-                            THEN d."Definition" -> 'taskRoleManagementRoles'
-                            ELSE '[]'::jsonb
-                        END) AS manager_role
-                    WHERE lower(manager_role) = ANY(@lowerManagerRoles)
-                  ))
+              AND (ut."MultiInstanceExecutionId" IS NULL OR mie."Status" = @activeExecution)
+              AND ((ut."Status" = 'active' AND manageable."CanAssign") OR manageable."CanManageRoles")
             """);
         var args = new List<(string Name, object Value)>
         {
@@ -587,27 +714,30 @@ public sealed partial class WorkflowRuntimeRepository(
         const string from = """
             FROM flowbit.user_tasks ut
             JOIN flowbit.workflow_instances w ON w."Id" = ut."InstanceId"
-            JOIN flowbit.workflow_definitions d ON d."Id" = w."WorkflowDefinitionId"
+            JOIN manageable_definitions manageable ON manageable."Id" = w."WorkflowDefinitionId"
             JOIN flowbit.execution_tokens token ON token."Id" = ut."TokenId"
             LEFT JOIN flowbit.multi_instance_executions mie ON mie."Id" = ut."MultiInstanceExecutionId"
             """;
-        var totalCount = await dbContext.Database
-            .SqlQueryRaw<long>(
-                $"SELECT COUNT(*) AS \"Value\" {from} {where}",
-                BuildParameters(args))
-            .SingleAsync(cancellationToken);
-
         var pageArgs = new List<(string Name, object Value)>(args)
         {
             ("take", pageSize),
             ("skip", (page - 1) * pageSize)
         };
-        var tasks = await dbContext.UserTasks
-            .FromSqlRaw(
-                $"SELECT ut.* {from} {where} ORDER BY ut.\"UpdatedAt\" DESC, ut.\"Id\" DESC LIMIT @take OFFSET @skip",
-                BuildParameters(pageArgs))
-            .AsNoTracking()
-            .ToListAsync(cancellationToken);
+        var (totalCount, tasks) = await SearchReadScope.RunAsync(dbContext, SearchOptions, async ct =>
+        {
+            var count = await dbContext.Database
+                .SqlQueryRaw<long>(
+                    $"{manageableDefinitions} SELECT COUNT(*) AS \"Value\" {from} {where}",
+                    BuildParameters(args))
+                .SingleAsync(ct);
+            var pageTasks = await dbContext.UserTasks
+                .FromSqlRaw(
+                    $"{manageableDefinitions} SELECT ut.* {from} {where} ORDER BY ut.\"UpdatedAt\" DESC, ut.\"Id\" DESC LIMIT @take OFFSET @skip",
+                    BuildParameters(pageArgs))
+                .AsNoTracking()
+                .ToListAsync(ct);
+            return (count, pageTasks);
+        }, cancellationToken);
 
         return new PagedResult<ManagedUserTaskRecord>(
             await ToManagedUserTaskRecordsAsync(tasks, false, cancellationToken),
@@ -637,7 +767,7 @@ public sealed partial class WorkflowRuntimeRepository(
               AND w."WorkflowKey" = @distributionWorkflowKey
               AND ut."Status" = @activeTask
               AND token."Status" = @activeToken
-              AND (mie."Id" IS NULL OR mie."Status" = @activeExecution)
+              AND (ut."MultiInstanceExecutionId" IS NULL OR mie."Status" = @activeExecution)
             """);
         var args = new List<(string Name, object Value)>
         {
@@ -668,23 +798,26 @@ public sealed partial class WorkflowRuntimeRepository(
             JOIN flowbit.execution_tokens token ON token."Id" = ut."TokenId"
             LEFT JOIN flowbit.multi_instance_executions mie ON mie."Id" = ut."MultiInstanceExecutionId"
             """;
-        var totalCount = await dbContext.Database
-            .SqlQueryRaw<long>(
-                $"SELECT COUNT(*) AS \"Value\" {from} {where}",
-                BuildParameters(args))
-            .SingleAsync(cancellationToken);
-
         var pageArgs = new List<(string Name, object Value)>(args)
         {
             ("take", pageSize),
             ("skip", (page - 1) * pageSize)
         };
-        var tasks = await dbContext.UserTasks
-            .FromSqlRaw(
-                $"SELECT ut.* {from} {where} ORDER BY ut.\"UpdatedAt\" DESC, ut.\"Id\" DESC LIMIT @take OFFSET @skip",
-                BuildParameters(pageArgs))
-            .AsNoTracking()
-            .ToListAsync(cancellationToken);
+        var (totalCount, tasks) = await SearchReadScope.RunAsync(dbContext, SearchOptions, async ct =>
+        {
+            var count = await dbContext.Database
+                .SqlQueryRaw<long>(
+                    $"SELECT COUNT(*) AS \"Value\" {from} {where}",
+                    BuildParameters(args))
+                .SingleAsync(ct);
+            var pageTasks = await dbContext.UserTasks
+                .FromSqlRaw(
+                    $"SELECT ut.* {from} {where} ORDER BY ut.\"UpdatedAt\" DESC, ut.\"Id\" DESC LIMIT @take OFFSET @skip",
+                    BuildParameters(pageArgs))
+                .AsNoTracking()
+                .ToListAsync(ct);
+            return (count, pageTasks);
+        }, cancellationToken);
 
         return new PagedResult<ManagedUserTaskRecord>(
             await ToManagedUserTaskRecordsAsync(tasks, includeVariables, cancellationToken),
@@ -753,16 +886,9 @@ public sealed partial class WorkflowRuntimeRepository(
                      )
                    OR EXISTS (
                       SELECT 1
-                      FROM jsonb_array_elements(
-                          CASE
-                              WHEN jsonb_typeof(wd."Definition"->'sequenceFlows') = 'array'
-                              THEN wd."Definition"->'sequenceFlows'
-                              ELSE '[]'::jsonb
-                          END) AS bypass_flow
-                      WHERE (bypass_flow->>'sourceRef')::integer = ut."NodeId"
-                        AND COALESCE((bypass_flow->>'isSelectable')::boolean, TRUE)
-                        AND NOT COALESCE((bypass_flow->>'isDefault')::boolean, FALSE)
-                        AND COALESCE((bypass_flow->>'canActWithoutClaim')::boolean, FALSE)
+                      FROM bypass_nodes bypass
+                      WHERE bypass."WorkflowDefinitionId" = w."WorkflowDefinitionId"
+                        AND bypass."NodeId" = ut."NodeId"
                      )
                     ))
                  OR delegation."Id" IS NOT NULL
@@ -1804,6 +1930,14 @@ public sealed partial class WorkflowRuntimeRepository(
         return entities.Select(ToRecord).ToList();
     }
 
+    // Tracked entities hold a mutation's changes, some not yet flushed, so a read inside its
+    // transaction lays them over the stored rows. A snapshot read follows a commit and locks
+    // nothing: what is still tracked is only as new as that commit, the snapshot may be
+    // newer, and the read's other rows come from the snapshot alone. So it lays nothing over.
+    private IEnumerable<TEntity> TrackedOverlay<TEntity>(DbSet<TEntity> set)
+        where TEntity : class =>
+        dbContext.InSnapshotRead ? [] : set.Local;
+
     public async Task<IReadOnlyList<ExecutionTokenRecord>> ListExecutionTokensAsync(
         long instanceId,
         string? status,
@@ -1823,7 +1957,7 @@ public sealed partial class WorkflowRuntimeRepository(
             .OrderBy(token => token.Id)
             .ToListAsync(cancellationToken);
         var byId = entities.ToDictionary(token => token.Id);
-        foreach (var tracked in dbContext.ExecutionTokens.Local.Where(token => token.InstanceId == instanceId))
+        foreach (var tracked in TrackedOverlay(dbContext.ExecutionTokens).Where(token => token.InstanceId == instanceId))
         {
             byId[tracked.Id] = tracked;
         }
@@ -2756,7 +2890,7 @@ public sealed partial class WorkflowRuntimeRepository(
         var entities = await query
             .ToListAsync(cancellationToken);
         var byId = entities.ToDictionary(execution => execution.Id);
-        foreach (var tracked in dbContext.GatewayExecutions.Local
+        foreach (var tracked in TrackedOverlay(dbContext.GatewayExecutions)
                      .Where(execution => execution.InstanceId == instanceId))
         {
             byId[tracked.Id] = tracked;
@@ -2859,14 +2993,14 @@ public sealed partial class WorkflowRuntimeRepository(
             .OrderBy(branch => branch.Id)
             .ToListAsync(cancellationToken);
         var byId = entities.ToDictionary(branch => branch.Id);
-        foreach (var tracked in dbContext.GatewayBranches.Local.Where(branch =>
+        foreach (var tracked in TrackedOverlay(dbContext.GatewayBranches).Where(branch =>
                      branch.Execution?.InstanceId == instanceId
                      || dbContext.GatewayExecutions.Local.Any(execution =>
                          execution.Id == branch.ExecutionId && execution.InstanceId == instanceId)))
         {
             byId[tracked.Id] = tracked;
         }
-        var localExecutionStatuses = dbContext.GatewayExecutions.Local
+        var localExecutionStatuses = TrackedOverlay(dbContext.GatewayExecutions)
             .Where(execution => execution.InstanceId == instanceId)
             .ToDictionary(execution => execution.Id, execution => execution.Status);
         return byId.Values
@@ -3099,14 +3233,15 @@ public sealed partial class WorkflowRuntimeRepository(
         long instanceId,
         CancellationToken cancellationToken)
     {
-        var trackedStates = dbContext.ComplexGatewayStates.Local
+        var trackedStates = TrackedOverlay(dbContext.ComplexGatewayStates)
             .Where(state => state.InstanceId == instanceId)
             .OrderBy(state => state.GatewayNodeId)
             .ToList();
         // Mutation transactions lock and track every state for the instance in
         // GetInstanceForUpdateAsync, so the local set is complete and avoids a
-        // repeated reader during scope reconciliation.
-        if (dbContext.Database.CurrentTransaction is not null
+        // repeated reader during scope reconciliation. A snapshot read locks nothing:
+        // an instance still tracked from an earlier commit says nothing about the states.
+        if (dbContext.InLockingTransaction
             && dbContext.WorkflowInstances.Local.Any(instance => instance.Id == instanceId))
         {
             return trackedStates.Select(ToRecord).ToList();
@@ -3670,34 +3805,35 @@ public sealed partial class WorkflowRuntimeRepository(
                 ParseFlowCounts(row.MiFlowCountsJson));
         }
 
+        // The page's inner joins fill every column below; a missing one is a broken row.
         return new InboxListItem(
-            row.InstanceId,
-            row.WorkflowId,
-            row.WorkflowDefinitionId,
-            row.WorkflowName,
-            row.WorkflowVersion,
+            Required(row.InstanceId, nameof(row.InstanceId)),
+            Required(row.WorkflowId, nameof(row.WorkflowId)),
+            Required(row.WorkflowDefinitionId, nameof(row.WorkflowDefinitionId)),
+            row.WorkflowName ?? throw MissingInboxColumn(nameof(row.WorkflowName)),
+            Required(row.WorkflowVersion, nameof(row.WorkflowVersion)),
             row.BusinessKey,
             row.BusinessKeyUniqueness,
-            row.TokenId,
-            row.UserTaskId,
+            Required(row.TokenId, nameof(row.TokenId)),
+            Required(row.UserTaskId, nameof(row.UserTaskId)),
             row.MultiInstanceExecutionId,
             row.ItemIndex,
             ParseJsonValue(row.ItemValueJson),
             row.Assignee,
-            row.CurrentNodeId,
-            row.CurrentNodeName,
+            Required(row.CurrentNodeId, nameof(row.CurrentNodeId)),
+            row.CurrentNodeName ?? throw MissingInboxColumn(nameof(row.CurrentNodeName)),
             row.CurrentNodeExternalId,
-            row.CurrentNodeType,
-            row.CurrentNodeRoles,
-            row.CurrentRequiresClaim,
-            row.CurrentRequiresAssignment,
-            row.Status,
+            row.CurrentNodeType ?? throw MissingInboxColumn(nameof(row.CurrentNodeType)),
+            row.CurrentNodeRoles ?? throw MissingInboxColumn(nameof(row.CurrentNodeRoles)),
+            Required(row.CurrentRequiresClaim, nameof(row.CurrentRequiresClaim)),
+            Required(row.CurrentRequiresAssignment, nameof(row.CurrentRequiresAssignment)),
+            row.Status ?? throw MissingInboxColumn(nameof(row.Status)),
             row.ClaimedBy,
             row.StartedBy,
-            row.TaskCreatedAt,
-            row.TaskUpdatedAt,
-            row.InstanceCreatedAt,
-            row.InstanceUpdatedAt,
+            Required(row.TaskCreatedAt, nameof(row.TaskCreatedAt)),
+            Required(row.TaskUpdatedAt, nameof(row.TaskUpdatedAt)),
+            Required(row.InstanceCreatedAt, nameof(row.InstanceCreatedAt)),
+            Required(row.InstanceUpdatedAt, nameof(row.InstanceUpdatedAt)),
             ParseVariables(row.VariablesJson),
             progress)
         {
@@ -3707,7 +3843,13 @@ public sealed partial class WorkflowRuntimeRepository(
             DueAt = row.DueAt,
             Priority = row.Priority
         };
+
+        static T Required<T>(T? value, string column) where T : struct =>
+            value ?? throw MissingInboxColumn(column);
     }
+
+    private static InvalidOperationException MissingInboxColumn(string column) =>
+        new($"An inbox row with a task has no {column}.");
 
     private static JsonElement? ParseJsonValue(string? json)
     {
@@ -3786,38 +3928,42 @@ public sealed partial class WorkflowRuntimeRepository(
         public long[] RetainedComplexLineageTokenIds { get; set; } = [];
     }
 
+    // The inbox statement returns the total on every row and, for a page past the end, one row
+    // with the total alone, so every column of a task is nullable here; ToInboxListItem reads
+    // only rows with a task, whose inner joins fill them.
     private sealed class InboxPageRow
     {
+        public long TotalCount { get; set; }
         public long? RolePolicyId { get; set; }
-        public long InstanceId { get; set; }
-        public long WorkflowId { get; set; }
-        public long WorkflowDefinitionId { get; set; }
-        public string WorkflowName { get; set; } = string.Empty;
-        public int WorkflowVersion { get; set; }
+        public long? InstanceId { get; set; }
+        public long? WorkflowId { get; set; }
+        public long? WorkflowDefinitionId { get; set; }
+        public string? WorkflowName { get; set; }
+        public int? WorkflowVersion { get; set; }
         public string? BusinessKey { get; set; }
         public string? BusinessKeyUniqueness { get; set; }
-        public long TokenId { get; set; }
-        public long UserTaskId { get; set; }
+        public long? TokenId { get; set; }
+        public long? UserTaskId { get; set; }
         public long? MultiInstanceExecutionId { get; set; }
         public int? ItemIndex { get; set; }
         public string? ItemValueJson { get; set; }
         public string? Assignee { get; set; }
-        public int CurrentNodeId { get; set; }
-        public string CurrentNodeName { get; set; } = string.Empty;
+        public int? CurrentNodeId { get; set; }
+        public string? CurrentNodeName { get; set; }
         public string? CurrentNodeExternalId { get; set; }
-        public string CurrentNodeType { get; set; } = string.Empty;
-        public string[] CurrentNodeRoles { get; set; } = [];
-        public bool CurrentRequiresClaim { get; set; }
-        public bool CurrentRequiresAssignment { get; set; }
-        public string Status { get; set; } = string.Empty;
+        public string? CurrentNodeType { get; set; }
+        public string[]? CurrentNodeRoles { get; set; }
+        public bool? CurrentRequiresClaim { get; set; }
+        public bool? CurrentRequiresAssignment { get; set; }
+        public string? Status { get; set; }
         public string? ClaimedBy { get; set; }
         public long? DelegationId { get; set; }
         public string? ActingFor { get; set; }
         public string? StartedBy { get; set; }
-        public DateTimeOffset TaskCreatedAt { get; set; }
-        public DateTimeOffset TaskUpdatedAt { get; set; }
-        public DateTimeOffset InstanceCreatedAt { get; set; }
-        public DateTimeOffset InstanceUpdatedAt { get; set; }
+        public DateTimeOffset? TaskCreatedAt { get; set; }
+        public DateTimeOffset? TaskUpdatedAt { get; set; }
+        public DateTimeOffset? InstanceCreatedAt { get; set; }
+        public DateTimeOffset? InstanceUpdatedAt { get; set; }
         public DateTimeOffset? DueAt { get; set; }
         public int? Priority { get; set; }
         public string VariablesJson { get; set; } = string.Empty;

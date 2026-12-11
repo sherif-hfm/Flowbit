@@ -84,6 +84,7 @@ The API does not have one universal error envelope. Clients should branch on HTT
 | Status | Contract and client behavior |
 | --- | --- |
 | `200`, `201`, `202`, `204` | Successful read/mutation, created resource, accepted durable work, or success without a response body. `201` and `202` endpoints described below set `Location`. A batch `202` means preparation is queued, not that its items have executed; a signal `202` means its recipients are frozen and their deliveries are queued. |
+| `400` `search_too_broad` | A [search that did not finish within its time limit](#search-time-limit) returns `{"code":"search_too_broad","error":"The search did not finish within 15 seconds. Narrow it with more filters or a shorter time range, or try again."}`. Nothing was read or changed. Narrow the search, or retry it later. |
 | `400` | Domain validation and a request that cannot be bound both return `{"error":"description"}`. For a JSON body that cannot be read, the description gives the cause and the JSON path. Task role/claim/flow mismatches are often domain errors, not `403`. For example, an `errorMatch` listing `"409"` as a string returns `The value has the wrong JSON type. Path: $.definition.flowNodes[3].errorMatch.httpStatusCodes[0]`, and a misspelled selector returns `Unknown property 'httpStatusRangez'.` with its path. Neither names the boundary, because the request never reached validation. One that lists a duplicate status fails validation and names the boundary and host IDs. Text with a null character (U+0000) that would reach the database, in a query parameter, a JSON string or member name, or a value a synchronous script or service response produced, returns `400` with an `error` that names the character, because PostgreSQL can neither store nor search for it. Nothing is written. The response does not say which value held it. |
 | `401` | Missing/invalid JWT or machine credentials. JWT middleware may return an empty body; service authentication errors can return `{"error":"description"}`. |
 | `403` | Required OIDC API scope or administrator/manager permission missing. Endpoint filters and authorization policies may return an empty body; service-level forbiddance returns an `error` object. A refusal by a [signal catalog](#signal-catalog) entry's rules, on a signal throw, cancel, or retry, returns `{"code":"signal_catalog_forbidden","error":"..."}`, so a client can tell it from a missing permission. |
@@ -141,6 +142,27 @@ Logical operators: `$and`, `$or`, `$not`. Comparisons: `$eq`, `$eqIgnoreCase`, `
 GET sorting uses repeated `sort=field:asc` or `sort=field:desc`; POST uses objects with `field` and `direction`. At most three criteria are accepted. Instance sorts: `id`, `createdAt`, `updatedAt`, default `updatedAt DESC, id DESC`. Inbox sorts include task and instance ID/creation/update fields plus `dueAt` and `priority`, which put tasks without a value last in both directions; the default is `taskUpdatedAt DESC, taskId DESC`. Node-activity sorts and range semantics are listed in its section. An ID tie-breaker makes ordering deterministic; sorting and filters are applied in PostgreSQL before paging.
 
 Object response examples below are **excerpts** when a DTO is large; the linked schema tables enumerate the complete response. Empty-list examples represent a valid search with no matches. Request examples are complete illustrative bodies, but their IDs, credentials, timestamps and authored inputs must match your deployment.
+
+### Search time limit
+
+Ten list and search routes count and page their results under a time limit in PostgreSQL: `GET /api/instances`, `POST /api/instances/search`, `GET /api/instances/inbox`, `POST /api/instances/inbox/search`, `GET /api/user-tasks/manage`, `POST /api/user-tasks/manage/search`, `GET /api/task-distribution/workflows/{workflowKey}/tasks`, `POST /api/task-distribution/workflows/{workflowKey}/tasks/search`, `GET /api/node-executions`, and `POST /api/node-executions/search`. The limit is the API host setting `WorkflowSearch:TimeoutSeconds`, 15 seconds by default; see [deployment configuration](deployment.md#configuration). A search that passes it returns `400`:
+
+```http
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+
+{"code":"search_too_broad","error":"The search did not finish within 15 seconds. Narrow it with more filters or a shorter time range, or try again."}
+```
+
+Branch on `code`, not on the message. The search changed nothing. Narrow it, for example with a business key, a workflow key, a node, or a shorter time range, or retry it later: a search that finishes on an idle database can pass the limit while the database is busy. Searches narrowed to one instance or business key, and the inbox of an actor's own tasks, stay well inside it. The response and the API's warning hold no filter value. Before this limit a search that ran past the API's 30-second database command timeout returned `500`. Every other request, change, and response of these routes is unchanged, and totals stay exact. See the [developer guide](developer-guide.md#search-limits) for how a client should answer it.
+
+### Consistent reads
+
+A response describes one moment, even when a transition commits while the server is reading it. Instance detail, the instance list and search, task management and task distribution with their searches, and the node-execution search and detail each read one database snapshot. The inbox and its search read their tasks, the latest values of those tasks' instances, and their total in one statement; only the shared-variable values behind their `canAct` flags are read separately. Totals match their pages, and an instance's status, execution positions, variables, and history, a task beside its instance, and a node visit beside its attributed variable writes all come from that same moment.
+
+A command that returns instance detail, such as starting an instance or taking a flow, reads that response in one snapshot after its own commit. When other work on the instance commits first, such as a Worker job the command queued, the response shows the instance after that work.
+
+A response may already be out of date when it arrives, so a client that waits for a state should poll until it appears. Once it appears, the response's other values are from that same moment, not an older one. Separate routes, such as an instance's calls or its [diagram history](#get-apiinstancesiddiagram-history), are separate reads.
 
 ## Authentication context
 
@@ -985,7 +1007,7 @@ Lists workflow instances matching filter criteria.
 **Body:** none.
 
 **Success:** `200` [PagedResultOfInstanceSummaryDto](#schema-pagedresultofinstancesummarydto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `403` Forbidden (missing OIDC API scope). See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `403` Forbidden (missing OIDC API scope). See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 GET /api/instances?pageSize=50 HTTP/1.1
@@ -1018,7 +1040,7 @@ Search workflow instances with advanced variable predicates.
 **JSON body:** [InstanceSearchRequest](#schema-instancesearchrequest). Required JSON object; field presence, nullability and defaults are in the linked schema.
 
 **Success:** `200` [PagedResultOfInstanceSummaryDto](#schema-pagedresultofinstancesummarydto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `403` Forbidden (missing OIDC API scope); `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `403` Forbidden (missing OIDC API scope); `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 POST /api/instances/search HTTP/1.1
@@ -1088,7 +1110,7 @@ The due-date and priority filters combine with each other and with the other fil
 **Body:** none.
 
 **Success:** `200` [PagedResultOfInboxItemDto](#schema-pagedresultofinboxitemdto).
-**Errors:** `400` Bad Request, including an unknown `dueStatus`, `dueFrom` not earlier than `dueTo`, or `minPriority` above `maxPriority`; `401` Unauthorized; `403` Forbidden (missing OIDC API scope). See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit), including an unknown `dueStatus`, `dueFrom` not earlier than `dueTo`, or `minPriority` above `maxPriority`; `401` Unauthorized; `403` Forbidden (missing OIDC API scope). See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 GET /api/instances/inbox?pageSize=50 HTTP/1.1
@@ -1121,7 +1143,7 @@ Search the actor inbox with advanced variable predicates.
 **JSON body:** [InboxSearchRequest](#schema-inboxsearchrequest). Required JSON object; field presence, nullability and defaults are in the linked schema.
 
 **Success:** `200` [PagedResultOfInboxItemDto](#schema-pagedresultofinboxitemdto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `403` Forbidden (missing OIDC API scope); `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `403` Forbidden (missing OIDC API scope); `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 POST /api/instances/inbox/search HTTP/1.1
@@ -2702,7 +2724,7 @@ List open tasks visible to assignment or role managers.
 **Body:** none.
 
 **Success:** `200` [PagedResultOfManagedUserTaskDto](#schema-pagedresultofmanagedusertaskdto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `403` Forbidden (missing OIDC API scope). See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `403` Forbidden (missing OIDC API scope). See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 GET /api/user-tasks/manage?pageSize=50 HTTP/1.1
@@ -2735,7 +2757,7 @@ Search manageable user tasks with advanced variable predicates.
 **JSON body:** [ManageableUserTaskSearchRequest](#schema-manageableusertasksearchrequest). Required JSON object; field presence, nullability and defaults are in the linked schema.
 
 **Success:** `200` [PagedResultOfManagedUserTaskDto](#schema-pagedresultofmanagedusertaskdto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `403` Forbidden (missing OIDC API scope); `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `403` Forbidden (missing OIDC API scope); `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 POST /api/user-tasks/manage/search HTTP/1.1
@@ -3546,7 +3568,7 @@ List tasks available to the authenticated workflow-family distributor.
 **Body:** none.
 
 **Success:** `200` [PagedResultOfManagedUserTaskDto](#schema-pagedresultofmanagedusertaskdto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `404` Not Found. See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `404` Not Found. See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 GET /api/task-distribution/workflows/example-api-approval/tasks?pageSize=50 HTTP/1.1
@@ -3584,7 +3606,7 @@ Search distributable tasks with advanced variable predicates.
 **JSON body:** [DistributableUserTaskSearchRequest](#schema-distributableusertasksearchrequest). Required JSON object; field presence, nullability and defaults are in the linked schema.
 
 **Success:** `200` [PagedResultOfManagedUserTaskDto](#schema-pagedresultofmanagedusertaskdto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `404` Not Found; `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `404` Not Found; `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 POST /api/task-distribution/workflows/example-api-approval/tasks/search HTTP/1.1
@@ -3785,7 +3807,7 @@ Search node executions across workflow versions and instances.
 **Body:** none.
 
 **Success:** `200` [PagedResultOfNodeExecutionSummaryDto](#schema-pagedresultofnodeexecutionsummarydto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `403` Forbidden (missing OIDC API scope). See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `403` Forbidden (missing OIDC API scope). See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 GET /api/node-executions?pageSize=50 HTTP/1.1
@@ -3818,7 +3840,7 @@ Search node executions with advanced variable predicates.
 **JSON body:** [NodeExecutionSearchBodyRequest](#schema-nodeexecutionsearchbodyrequest). Required JSON object; field presence, nullability and defaults are in the linked schema.
 
 **Success:** `200` [PagedResultOfNodeExecutionSummaryDto](#schema-pagedresultofnodeexecutionsummarydto).
-**Errors:** `400` Bad Request; `401` Unauthorized; `403` Forbidden (missing OIDC API scope); `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
+**Errors:** `400` Bad Request, including [`search_too_broad`](#search-time-limit); `401` Unauthorized; `403` Forbidden (missing OIDC API scope); `413` Payload Too Large; `415` Unsupported Media Type. See [error envelopes](#errors-and-concurrency) and the family rules above.
 
 ```http
 POST /api/node-executions/search HTTP/1.1

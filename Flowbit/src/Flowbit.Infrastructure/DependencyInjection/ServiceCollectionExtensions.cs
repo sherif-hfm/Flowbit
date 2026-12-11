@@ -43,6 +43,8 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton(new ServiceTaskOptions());
         services.TryAddSingleton(new MessageDeliveryOptions());
         services.TryAddSingleton(new ScriptOptions());
+        // The API registers its validated search limit first; this default serves other hosts and tests.
+        services.TryAddSingleton(new WorkflowSearchOptions());
         services.AddDbContext<AppDbContext>((provider, options) =>
             options.UseNpgsql(provider.GetRequiredService<NpgsqlDataSource>(), FlowbitDatabase.ConfigureProvider));
         services.AddMemoryCache();

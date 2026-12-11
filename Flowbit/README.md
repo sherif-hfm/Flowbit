@@ -314,6 +314,83 @@ like that one, so a transaction-mode connection pooler stays safe. See
 [database connections](../docs/deployment.md#database-connections) for the
 measurements, connection poolers, and migrations applied while a host runs.
 
+### Reads at scale
+
+PERF-01 phase 2 made the inbox, task management, and the node-execution search cost
+what they return rather than all open work or all history:
+
+- **The inbox** (`ListInboxAsync`) is one statement that returns the total and the
+  page. Its first stage, `task_candidates`, selects through indexes every active task
+  the actor could see: assigned to the actor (`IX_user_tasks_AssigneeLower_Status_UpdatedAt_Id`),
+  unassigned with one of the actor's roles (`IX_user_tasks_open_pool_roles`, a GIN index on
+  `flowbit.lower_text_array("Roles")`), unassigned with no role
+  (`IX_user_tasks_open_pool_no_roles`), or owned by a user who delegated to the actor
+  (`IX_user_tasks_Owner_Lower_Status_UpdatedAt_Id`, through the grants in `my_delegations`).
+  `base_candidates` then applies the whole `WHERE` that `BuildInboxWhere` builds, unchanged,
+  to those candidates, so the candidates may be wider than the result but never narrower.
+  The selections are disjoint, so `UNION ALL` needs no de-duplication; the delegated one
+  leaves out what the others hold. A filter on the instance or its business key narrows
+  every selection too, so the lookup each task action makes starts from that instance. The
+  delegation lookup joins each delegator's newest grant (`newest_grants`) and the
+  claim-bypass test reads `bypass_nodes`, both built once per call. Only executions with
+  one item per actor are ranked. Any new way to own a task must add a selection to
+  `task_candidates`, or the inbox will not show it. `InboxStatementComparisonTests`
+  compares the statement with the two it replaced (`ReferenceTaskStatements`) over
+  generated data.
+- **Task management** decides the manager-role check once for each definition version
+  (`manageable_definitions`) instead of once for each task. It and task distribution test a
+  multi-instance item with `ut."MultiInstanceExecutionId" IS NULL OR mie."Status" = ...`,
+  never `mie."Id" IS NULL`: the foreign key makes the two equal, but PostgreSQL estimated
+  the second from the execution table, as almost no row, and then joined every open task to
+  its instance one at a time. `TaskManagementStatementComparisonTests` compares both with
+  their replaced statements.
+- **The node-execution search** takes a page of at most 2,000,000 matches from the sorted
+  set of all matches (`NodeExecutionQueryRepository.DefaultSortedPageThreshold`); past
+  that it walks the index of the order, as before.
+- **The search limit.** `SearchReadScope` runs the count and page statements of the inbox,
+  task management, task distribution, the instance list, and the node-execution search
+  in a transaction with `SET LOCAL statement_timeout` from `WorkflowSearch:TimeoutSeconds`
+  (15 by default), and reports a cancelled statement as `WorkflowSearchTooBroadException`,
+  which the API answers `400` with the code `search_too_broad`. A caller's own cancellation
+  stays a cancellation. Reads that follow the page, such as its variables, stay outside.
+- **The Worker's polling.** `IX_workflow_jobs_queued_due` serves the wake-up and the queue
+  statistics, and the lease statement for queued jobs reads the clock once
+  (`(SELECT clock_timestamp())`), so an index can bound it.
+
+### Snapshot reads
+
+Instance detail is about twenty statements: the instance, its variables, history, audits,
+tokens, tasks, multi-instance and gateway state, calls, and signal waits. At PostgreSQL's
+default isolation each statement sees what was committed when it started, so a transition
+committing in between produced a response that never existed: the token already at the next
+node beside the variables from before the step that moved it. Acceptance scenarios that
+polled detail until a token arrived then read stale variables.
+
+`SnapshotReads.ReadInSnapshotAsync` runs such a read in one repeatable-read transaction
+(`IUnitOfWork.BeginSnapshotReadAsync`). It covers instance detail, the instance list and
+search, task management and task distribution with their searches, and the node-execution
+search and detail. The inbox needs none: its tasks, their instances' values, and its total
+come from one statement.
+
+- **Cost.** Npgsql sends the `BEGIN` with the first statement, so the snapshot adds one
+  round trip, its `COMMIT`. A list inside it adds one more, because `SearchReadScope` sets
+  its limit back for the caller's transaction. It takes no lock and writes nothing. A
+  detail read measured 16.4 ms with the snapshot and 16.6 ms without (2,400 reads each
+  against a local container), because the read also keeps one connection instead of
+  taking one from the pool for each statement.
+- **Inside a transaction.** The read shares the caller's transaction. The engine reads
+  detail there only while it holds the instance's lock, so nothing commits in between.
+- **After a command.** A command that returns detail (start, take flow, claim,
+  reactivation, version change, an administrative action) commits first and then reads
+  its response in a snapshot. If other work on the instance commits in between, such as a
+  Worker job the command queued, the response shows the instance after that work.
+- **Tracked state.** Ending the snapshot never clears the change tracker, which may still
+  hold the entities a caller just committed. The snapshot does not read them: inside a
+  mutation the runtime reads lay tracked entities over the stored rows, and in a snapshot
+  that overlay (`TrackedOverlay`) is empty, because a tracked row is only as new as the
+  commit that wrote it. A repository that trusts tracked rows because a transaction is
+  open tests `AppDbContext.InLockingTransaction`, which is false in a snapshot.
+
 ### Waiting-task roles
 
 User tasks and selectable, non-default outgoing flows can use `rolesVariable`

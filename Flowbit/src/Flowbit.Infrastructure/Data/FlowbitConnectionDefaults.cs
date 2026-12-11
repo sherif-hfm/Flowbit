@@ -43,6 +43,16 @@ public static partial class FlowbitConnectionDefaults
         return builder.ConnectionString;
     }
 
+    /// <summary>
+    /// The connection string's <c>Command Timeout</c> in seconds, Npgsql's default of 30 when it
+    /// sets none; 0 means commands never time out.
+    /// </summary>
+    public static int CommandTimeoutSeconds(string connectionString)
+    {
+        ArgumentNullException.ThrowIfNull(connectionString);
+        return new NpgsqlConnectionStringBuilder(connectionString).CommandTimeout;
+    }
+
     /// <summary>Whether the connection string sets Npgsql's <c>Maximum Pool Size</c>.</summary>
     public static bool SetsMaxPoolSize(string connectionString)
     {

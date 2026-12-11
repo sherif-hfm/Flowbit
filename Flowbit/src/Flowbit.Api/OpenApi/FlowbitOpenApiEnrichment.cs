@@ -207,6 +207,21 @@ internal static partial class FlowbitOpenApiEnrichment
                 : $"JSON input for this operation. The referenced schema defines required fields, nullability, formats, and nested contracts. Purpose: {documentation.Description}";
     }
 
+    // The list and search routes whose count and page run under the search limit (PERF-01).
+    private static readonly HashSet<string> TimeLimitedSearches = new(StringComparer.Ordinal)
+    {
+        "GET /api/instances",
+        "POST /api/instances/search",
+        "GET /api/instances/inbox",
+        "POST /api/instances/inbox/search",
+        "GET /api/user-tasks/manage",
+        "POST /api/user-tasks/manage/search",
+        "GET /api/task-distribution/workflows/{workflowKey}/tasks",
+        "POST /api/task-distribution/workflows/{workflowKey}/tasks/search",
+        "GET /api/node-executions",
+        "POST /api/node-executions/search"
+    };
+
     private static void DescribeResponses(OpenApiOperation operation, OperationDocumentation documentation)
     {
         operation.Responses ??= new OpenApiResponses();
@@ -227,6 +242,8 @@ internal static partial class FlowbitOpenApiEnrichment
                 "202" => "The durable operation was accepted or joined. The response reports current preparation or execution state; acceptance does not mean every item has completed.",
                 "204" => "The operation succeeded and returns no response body.",
                 "302" => "Redirect to the Development Swagger UI at /swagger. This is documentation discovery, not a health check.",
+                "400" when TimeLimitedSearches.Contains(documentation.Key) =>
+                    "The request is malformed or violates a Flowbit domain rule, or the search did not finish within WorkflowSearch:TimeoutSeconds (15 seconds by default). A search past its limit returns {\"code\":\"search_too_broad\",\"error\":\"...\"}: narrow it with more filters or a shorter time range, or try again later. Otherwise the response normally contains a human-readable error diagnostic; for a JSON body that cannot be read, it names the cause and the JSON path.",
                 "400" => "The request is malformed or violates a Flowbit domain rule. The response normally contains a human-readable error diagnostic; for a JSON body that cannot be read, it names the cause and the JSON path.",
                 "401" => "Authentication failed or required bearer or machine credentials were not supplied. The response can be empty or contain a diagnostic error object.",
                 "403" => "The authenticated caller lacks the required administrator, manager, role, or scope permission. The response can be empty or contain a diagnostic error object.",

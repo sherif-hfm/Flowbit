@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | In progress since 2026-12-07: phase 1 is implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07). Phase 2 is planned since 2026-12-09, see its [evidence](#phase-2-evidence-2026-12-09) and its [plan](#phase-2-reads-at-scale-effort-m-to-l). Phase 3 needs a design before it starts, and phases 4 to 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
+| Status | In progress since 2026-12-07: phases 1 and 2 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07) and [phase 2 results](#phase-2-results-2026-12-09). Phase 3 needs a design before it starts, and phases 4 to 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
 | Category | Performance and capacity |
 | Effort | L for all six phases; the first release is S, then M to L, then M |
 | Priority | Not ranked |
@@ -22,7 +22,7 @@ Keep a deployment fast as its data grows, then raise how much work it carries, i
 5. Run fewer database statements for each transition.
 6. Store less for each completed instance.
 
-The first release is phases 1 to 3. Phase 1 is implemented, phase 2 is planned, and phase 3 needs a design first, as [status by part](#status-by-part) says. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
+The first release is phases 1 to 3. Phases 1 and 2 are implemented, and phase 3 needs a design first, as [status by part](#status-by-part) says. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
 
 ## Why it adds value
 
@@ -66,17 +66,17 @@ Quick fixes (phase 1):
 
 Reads at scale (phase 2), revised on 2026-12-09 with the [phase 2 evidence](#phase-2-evidence-2026-12-09):
 
-- [ ] On the open-task database, a manager's inbox of 1,500 tasks takes at most 100 ms at the median, the Finance pool's first page of 50,000 at most 500 ms, and the inbox of an actor with no tasks at most 50 ms. The first two took 3.6 and 3.4 seconds, and an empty Finance inbox took 1.1 seconds at 150,000 open tasks. Since phase 1 they take 1.35 and 1.09 seconds.
-- [ ] On the combined database, a manager's inbox takes at most 200 ms. It took 57 seconds, and 0.41 seconds since phase 1.
-- [ ] On the open-task database, 8 users who open the inbox before each action complete at least 2.8 purchase requests per second. They completed 0.20, and 3.76 without the inbox reads.
-- [ ] Task management's first page takes at most 1 second on the open-task database and on the combined database. It took 6.4 and 48 seconds, and 6.4 and 3.3 seconds since phase 1.
-- [ ] The first page of running instances takes at most 200 ms on the combined database. It took 6.3 seconds, and 27–29 ms since phase 1. Phase 2 does not change this statement, so this criterion is a check that it stays there.
-- [ ] No search returns `500` because it ran out of time. A search that passes its limit, 15 seconds by default, returns `400` with the code `search_too_broad`. On the combined database, the node-execution search for visits completed in a window that holds at least 1.2 million of them finishes within 5 seconds, wherever in the history the window lies. Revised: the criterion named the last day, which holds no visit on a copied history.
-- [ ] With 150,000 queued jobs and none due, each of the Worker's polling statements takes under 5 ms on average. The wake-up query took 128 ms, and 66 ms at the current commit.
-- [ ] Every inbox, task-management, and search response keeps its current membership, total, order, and paging. A test runs the old and the new inbox statements over generated data that covers roles, assignment, claims, delegation, one item per actor, visibility conditions, filters, and sorts, and compares their results. The plan lists its cases.
-- [ ] With prepared statements on, no inbox probe on the three databases is slower than with them off. Carried over from phase 1, where the inbox kept a generic plan that was 1–17% slower.
-- [ ] An inbox whose pool tasks are claimed by other users is no slower than the same inbox with them unclaimed. Added: the claim-bypass check costs time for each such task, and no probe had one.
-- [ ] On a small database, 8 users still complete at least 4.7 purchase requests per second, the phase 1 criterion, with the new indexes and the search limit in place.
+- [x] On the open-task database, a manager's inbox of 1,500 tasks takes at most 100 ms at the median, the Finance pool's first page of 50,000 at most 500 ms, and the inbox of an actor with no tasks at most 50 ms. The first two took 3.6 and 3.4 seconds, and an empty Finance inbox took 1.1 seconds at 150,000 open tasks. Since phase 1 they take 1.35 and 1.09 seconds. Met on 2026-12-09: 35–36 ms, 360–363 ms, and 10 ms, against 1,365 ms, 1,142 ms, and 262 ms before phase 2.
+- [x] On the combined database, a manager's inbox takes at most 200 ms. It took 57 seconds, and 0.41 seconds since phase 1. Met: 22–30 ms, against 451 ms before phase 2.
+- [x] On the open-task database, 8 users who open the inbox before each action complete at least 2.8 purchase requests per second. They completed 0.20, and 3.76 without the inbox reads. Met: 2.76, 2.80, 2.82, against 0.61, 0.62, 0.59 before phase 2.
+- [x] Task management's first page takes at most 1 second on the open-task database and on the combined database. It took 6.4 and 48 seconds, and 6.4 and 3.3 seconds since phase 1. Met: 0.39–0.57 and 0.25 seconds, against 6.6 and 3.4 before phase 2.
+- [x] The first page of running instances takes at most 200 ms on the combined database. It took 6.3 seconds, and 27–29 ms since phase 1. Phase 2 does not change this statement, so this criterion is a check that it stays there. Met: 28 ms.
+- [x] No search returns `500` because it ran out of time. A search that passes its limit, 15 seconds by default, returns `400` with the code `search_too_broad`. On the combined database, the node-execution search for visits completed in a window that holds at least 1.2 million of them finishes within 5 seconds, wherever in the history the window lies. Revised: the criterion named the last day, which holds no visit on a copied history. Met: 2.48–2.51 s for windows of 1,249,076 visits at the history's old end, its middle, and the window of the evidence, each of which returned `500` before phase 2. `SearchLimitTests` shows the `400` for all five reads. A search that passes the limit only because the cache is cold is now refused too; see the results.
+- [x] With 150,000 queued jobs and none due, each of the Worker's polling statements takes under 5 ms on average. The wake-up query took 128 ms, and 66 ms at the current commit. Met: over five idle minutes the wake-up averaged 0.028 ms, the queue statistics 0.048 ms, and the lease of due queued jobs 0.020 ms, against 27, 60, and 32 ms; no statement of the idle Worker averaged over 0.1 ms.
+- [x] Every inbox, task-management, and search response keeps its current membership, total, order, and paging. A test runs the old and the new inbox statements over generated data that covers roles, assignment, claims, delegation, one item per actor, visibility conditions, filters, and sorts, and compares their results. The plan lists its cases. Met: `InboxStatementComparisonTests` (1,155 comparisons over 399 tasks), `TaskManagementStatementComparisonTests` (1,356 over 240 tasks, task distribution included), and `NodeExecutionPageComparisonTests` agree, and each checks that its data reaches the cases.
+- [x] With prepared statements on, no inbox probe on the three databases is slower than with them off. Carried over from phase 1, where the inbox kept a generic plan that was 1–17% slower. Met within noise: in alternating runs every inbox probe was faster with preparation, on the combined database by 5–50%, except the open-task Finance amount filter, 420.6 and 418.2 ms against 417.8 and 419.0. The history database is now the combined one.
+- [x] An inbox whose pool tasks are claimed by other users is no slower than the same inbox with them unclaimed. Added: the claim-bypass check costs time for each such task, and no probe had one. Met: with 5,000 of 55,000 Finance tasks claimed by others, 384.5, 378.5, and 375.5 ms, against 378.4, 380.8, and 379.1 ms with them unclaimed; before phase 2, 1,239 against 884 ms.
+- [x] On a small database, 8 users still complete at least 4.7 purchase requests per second, the phase 1 criterion, with the new indexes and the search limit in place. Met: 4.63, 4.73, 4.91 with the limit, and 4.73, 4.50, 4.96 without it in alternating runs on one database, so the limit's round trip costs nothing measurable and the inbox keeps it; 4.91, 4.85, 4.80 before phase 2 on another fresh database.
 
 Retention (phase 3):
 
@@ -109,7 +109,7 @@ Checked again on 2026-12-07, at commit `9966d78`: still none of this is implemen
 - **Code facts read again, which still hold.** `gateway_executions` has only its partial indexes for active rows. The only index on a queued job's due time leads with the queue class and priority. Retention removes one instance in a batch and at most 20 batches for a category. `compose.yaml` sets no `shm_size`, and neither it nor the data source sets a pool size or statement preparation. `flowbit.lifecycle_event_targets` is defined only in `AddOutboundLifecycleWebhooks`.
 - **Not checked.** Whether the three test databases still exist; Docker Desktop was not running.
 
-The sections after [phase 2 evidence](#phase-2-evidence-2026-12-09) describe the state before phase 1.
+The sections after [phase 2 results](#phase-2-results-2026-12-09) describe the state before phase 1.
 
 ### Phase 1 results (2026-12-07)
 
@@ -254,6 +254,92 @@ Measured at commit `b69d7c8` on the same machine and databases as phase 1, with 
 - **Where the pool's gain comes from.** Adding only the candidate selection to the current two statements gave the manager 29 ms for each, but left the Finance pool at 0.56 and 0.59 s. The pool gains from one statement in place of two, a delegation lookup over the actor's own grants, and ranking only the tasks of one-per-actor executions.
 - **A pool's time grows with the pool.** The Finance pool meets 500 ms with an exact total, at about 7 ms for each 1,000 pool tasks.
 - **The Worker statements were not rewritten.** The index alone was enough.
+
+### Phase 2 results (2026-12-09)
+
+Measured on the same machine and databases as the [phase 2 evidence](#phase-2-evidence-2026-12-09), at commit `ac79d87` before and with phase 2's changes on top of it after. PostgreSQL 17 ran in Docker Desktop at its default configuration with `--shm-size=1g`. The API and Worker were Release builds published to one folder on one disk, the API with `Maximum Pool Size=60` and the default connection settings. Every probe is the median of 30, one request at a time, and every rate the median of three 3-minute runs at 8 users after a warm-up, all three listed.
+
+**The test data.** With the user's agreement on 2026-12-09, the 150,000 queued timer jobs of the open-task database and the 30,000 of the combined database, due on 2026-12-10, moved one year later with their timer subscriptions, and both tables were vacuumed. The history database no longer exists on its own: phase 1 turned it into the combined database. For the claimed-pool criterion, a copy of the open-task database got 5,000 more requests parked at the budget check with the new `--park-at budget-claimed`, each claimed by one of ten Finance users the probes never act as. The purchase runs with inbox reads added about 4,500 completed requests to the open-task database over the day.
+
+**What changed.**
+
+- **The inbox** is one statement that returns the total and the page. Its first stage selects the actor's candidates through indexes: assigned to the actor, unassigned with one of the actor's roles (`IX_user_tasks_open_pool_roles`, a GIN index on `flowbit.lower_text_array("Roles")`), unassigned without roles (`IX_user_tasks_open_pool_no_roles`), or owned by a user who delegated to the actor. Today's whole `WHERE` then runs on the candidates unchanged. Five refinements came from the measurements: the selections are disjoint, so `UNION ALL` needs no de-duplication, which spilled to disk on a pool of 50,000; a filter on the instance or its business key narrows each selection, so the lookup every task action makes starts from that instance; the delegation lookup joins each delegator's newest grant, chosen once, instead of running for each task; only executions with one item per actor are ranked; and the page's variables and multi-instance counts are materialized, because a generic plan aggregated them again for each row of the page.
+- **Task management** decides the manager-role check once for each definition version. With 2,008 versions holding 12 MB of JSON that stage takes 57 ms per statement, under the plan's 100 ms, so the role lists stay in the JSON.
+- **Task management and task distribution** test a multi-instance item with `ut."MultiInstanceExecutionId" IS NULL` instead of `mie."Id" IS NULL` after the left join. The foreign key makes them equal, but PostgreSQL estimated the second from the execution table, as one row, and then joined all 250,000 open tasks to their instances one at a time: task management's count and page took 0.68–0.76 and 0.70 s in psql with the first change alone, and 0.39 and 0.06 s with this one. Task distribution's first page took 1.5–1.9 s in psql, over the plan's one second, so it changed too: 0.12–0.13 s for the count and 2 ms for the page.
+- **The node-execution page** comes from the sorted set of all matches when there are at most 2,000,000, and from a walk of the order's index otherwise. `CustomPlanScope` stays around both statements.
+- **The search limit.** `SearchReadScope` sets `statement_timeout` for the count and page of the inbox, task management, task distribution, the instance list, and the node-execution search; `WorkflowSearch:TimeoutSeconds` is 15 by default, from 1 to 25 and below the connection's command timeout; and a cancelled statement becomes `400` with the code `search_too_broad` and a warning that names the route and the limit.
+- **The Worker's polling.** `IX_workflow_jobs_queued_due` serves the wake-up and the queue statistics. The lease statement for due queued jobs compares the due time with `(SELECT clock_timestamp())` instead of `clock_timestamp()`. That was not in the plan: PostgreSQL never bounds an index scan with `clock_timestamp()` itself, so the statement already read every queued control job (32 ms), and with the new index it chose to read all 150,000 of its entries, 332 ms with a generic plan and 607 ms with a custom one. Reading the clock once lets the index bound the scan: 0.07 ms.
+- **Migrations.** `AddLowerTextArrayFunction`, `AddInboxPoolIndexes`, and `AddQueuedJobDueIndex`, the indexes built concurrently with the guard of phase 1. They took about 4 seconds on the open-task database and about 6 on the combined one, whose 4.7 million task rows the pool indexes read twice.
+- **The load test.** An actor with no tasks among the probes, `--park-at budget-claimed`, `--probe-window` for the node-execution probe's window, and `--probe-only`.
+
+**Reads.**
+
+| Probe | Database | Before | After |
+| --- | --- | ---: | ---: |
+| A manager's inbox, 1,500 tasks | Open-task | 1,365 ms | 35–36 ms |
+| The Finance pool, first page of 50,000 | Open-task | 1,142 ms | 360–363 ms |
+| The Finance pool by due date | Open-task | 1,129 ms | 356–358 ms |
+| The Finance pool, page 100 | Open-task | 1,109 ms | 361–362 ms |
+| The Finance pool, amount filter, 7,567 | Open-task | 1,129 ms | 418–421 ms |
+| An actor with no tasks | Open-task | 262 ms | 10 ms |
+| The Finance inbox by business key | Open-task | 42 ms | 23 ms |
+| Task management, first page | Open-task | 6.6 s | 0.39–0.57 s |
+| Active node executions | Open-task | 484 ms | 385–390 ms |
+| Node executions completed on 2026-12-07, 500,000 | Open-task | 613 ms | 573–587 ms |
+| Running instances, first page | Open-task | 33 ms | 35–39 ms |
+| A manager's inbox, 300 tasks | Combined | 451 ms | 22–30 ms |
+| An empty Finance inbox | Combined | 140 ms | 7 ms |
+| An actor with no tasks | Combined | 131 ms | 7 ms |
+| The Finance inbox by business key | Combined | 13 ms | 53–54 ms |
+| Task management, first page | Combined | 3.4 s | 0.25 s |
+| Active node executions | Combined | 326 ms | 128 ms |
+| Node executions completed 2026-09-04 to 10-01, 1,249,076 | Combined | `500` after 30 s | 2.51 s |
+| Node executions completed 2026-07-15 to 08-11, 1,249,076 | Combined | `500` after 30 s | 2.48 s |
+| Node executions completed 2026-02-15 to 03-14, 1,249,076 | Combined | `500` after 30 s | 2.49 s |
+| Running instances, first page | Combined | 28 ms | 28 ms |
+| Instances filtered by amount, 334,697 | Combined | 4.9 s | 4.6 s cached; `400` cold |
+| A completed instance's detail | Combined | 20–25 ms | 19–23 ms |
+
+A range is the medians of separate runs of the build. The inbox figures after are from the final build in alternating runs with preparation on; the node-execution windows used 5 repeats.
+
+**Purchase requests.**
+
+| Database | Build | Purchase requests per second | **Approve**, p50 | Inbox page, p50 / p95 |
+| --- | --- | --- | --- | --- |
+| Open-task, inbox before each action | Before | 0.61, 0.62, 0.59 | 141–155 ms | 2.28–2.38 / 4.22–4.30 s |
+| Open-task, inbox before each action | After | 2.76, 2.80, 2.82 | 213–217 ms | 176–184 / 1,282–1,315 ms |
+| Small, fresh | Before | 4.91, 4.85, 4.80 | 284–288 ms | |
+| Small, fresh | After | 4.63, 4.73, 4.91 | 280–285 ms | |
+| Small, fresh | After, without the search limit | 4.73, 4.50, 4.96 | 284–300 ms | |
+
+On the open-task database the build before the last refinement, the materialized page values, ran 2.96, 2.96, and 2.91 purchase requests per second, on about 1,600 fewer completed requests. The small-database runs alternated the two builds on one database; the build without the limit was the final build with `SearchReadScope` skipped, made for this measurement only.
+
+**The claimed pool.** On the copy with 5,000 of 55,000 Finance tasks claimed by other users, the Finance inbox, which then holds 50,000:
+
+| Build | Claimed by others | Unclaimed |
+| --- | --- | --- |
+| Before | 1,239 ms | 884 ms |
+| After, three pairs | 384.5, 378.5, 375.5 ms | 378.4, 380.8, 379.1 ms |
+
+**The Worker, idle for five minutes** on the open-task database with 150,000 queued timer jobs, none due, from `pg_stat_statements`:
+
+| Statement | Calls | Mean before | Mean after |
+| --- | ---: | ---: | ---: |
+| Wake-up (`GetNextWakeAtAsync`) | 57–59 | 27.4 ms | 0.028 ms |
+| Queue statistics | 60 | 59.9 ms | 0.048 ms |
+| Lease of due queued jobs | 114–118 | 32.1 ms | 0.020 ms |
+
+All its statements together took 8.8 seconds of PostgreSQL time in the five minutes before, and about 0.06 after.
+
+**Findings.**
+
+- **An inbox costs the actor's own work.** A manager's 1,500 tasks take 35 ms, an actor with no task 10 ms. A pool still costs what it holds, about 7 ms for each 1,000 tasks: the Finance pool's 50,000 take 360 ms. With prepared statements every inbox probe is as fast or faster than without, now that the page's values are materialized: before that, a generic plan made a manager's inbox on the combined database 1–2 ms slower.
+- **The business-key inbox on the combined database is slower.** 53 ms against 13: the business key is looked up once over all 1,079,614 instances, because no index starts with it, where the old statement started from the actor's roles and found no Finance task. On the open-task database the same probe went from 42 to 23 ms. Both are well inside a page load.
+- **A cold cache now meets the limit.** On the combined database, right after the index builds and the node-execution scans, the instance search by amount took 16.9 seconds in psql and the API refused it with `search_too_broad` until its pages were back in memory; warm it took 4.6 seconds, and 1.7–2.1 seconds with 64 MB of `work_mem`. Before phase 2 such a search finished, slowly, until 30 seconds. The deployment guide gives the `work_mem` finding and how to size the limit.
+- **Index maintenance.** The two partial `user_tasks` indexes hold only open pool tasks and the job index only queued jobs; on the small database, where every task and job passes through them, the purchase rate is in the table above.
+- **Statement counts.** The inbox now runs one statement for its total and page instead of two, so an inbox request reads one statement fewer; `InboxVisibilityPostgresApiTests` and `UserDelegationTaskAccessApiTests` count it.
+
+**Tests.** New: `InboxStatementComparisonTests`, `TaskManagementStatementComparisonTests`, and `NodeExecutionPageComparisonTests`, against copies of the replaced statements (`ReferenceTaskStatements`) in databases of their own; `SearchLimitTests` for each of the five reads, cancellation, the scope inside a caller's transaction, and the setting's validation; and `ReadsAtScaleMigrationTests` for the indexes, the function, an invalid index rebuilt, and `Down`. The full suite passed 6,687 of 6,690 tests on the final code. Two failures were statement counts in `UserTaskApiTests` that still expected the inbox's separate count; they now expect the one statement, and that class and the third one's class then passed (61 tests). The third failure was a Webhooks page test that timed out after 5 seconds early in the run and passes alone. The browser smoke suite passed all 157 scenarios. The acceptance suite passed 190 of 193; the three failures were automatic multi-instance scenarios, one after another, that passed alone and in a rerun of their class (15). Two of them read an instance whose positions had moved on while its variables had not: instance detail read variables and positions as separate statements, so a commit between the two reads gave that result. Phase 2 did not cause it; a separate change now reads detail and the list reads in one snapshot (see [snapshot reads](../../Flowbit/README.md#snapshot-reads)). The third lost its Blazor connection. In a real browser, My work, Task management, Distribution search, Instances, and Activity each showed the `search_too_broad` message with a 1-second limit while a lock held their table, at the desktop size and at 375×812 for My work, and loaded again once the lock ended, with no console errors.
 
 ### History slows every transition
 
@@ -432,12 +518,12 @@ Each phase ends with its figures recorded on this page and in [Capacity planning
 
 ### Status by part
 
-Set on 2026-12-07, and updated on 2026-12-09 when phase 2 was planned. Phase 1 is implemented, and phase 2 is a plan that work can start from. The steps under the other phases are an outline, and each of those phases needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
+Set on 2026-12-07, and updated on 2026-12-09 when phase 2 was planned and then implemented. Phases 1 and 2 are implemented. The steps under the other phases are an outline, and each of those phases needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
 
 | Part | Status | Before work starts |
 | --- | --- | --- |
 | Phase 1: quick fixes | Implemented | Implemented and measured on 2026-12-07 and 08; see its [results](#phase-1-results-2026-12-07). Two of its criteria are not met and pass to phase 2: inboxes on 250,000 open tasks take up to 1.35 s, not 1.2 s, and with prepared statements the inbox keeps generic plans, by the user's decision. |
-| Phase 2: reads at scale | Planned | Planned on 2026-12-09: the plans are captured, both decisions are made, and the [plan](#phase-2-reads-at-scale-effort-m-to-l) names each statement's new shape, each index and its migration, the search error, and the tests. One thing needs the user's agreement before its first step: what to do with the test databases' timer jobs, which fall due on 2026-12-10. |
+| Phase 2: reads at scale | Implemented | Planned and implemented on 2026-12-09, and measured the same day; see its [results](#phase-2-results-2026-12-09). The user chose to move the test databases' timer jobs one year later. Three changes went beyond the plan, each because a measurement asked for it: task distribution's statements, the multi-instance condition of task management, and the Worker's lease statement for queued jobs. |
 | Phase 3: retention | Needs a design | Its step 1 measurement, and an answer to why a run removes one instance in a batch and at most 20 batches for a category. Then a design that names the new budget, what bounds it while work runs, the preview's statement, and the tests. |
 | Phases 4 to 6 | Not planned | Each is planned on its own after the first release, starting from its own measuring step. |
 | Webhook capture lookup | Needs a decision | The choice of fix and of when it ships. Its steps are otherwise complete. |
@@ -456,7 +542,7 @@ No phase is meant to change what a workflow does, what an API returns, or what a
 | 6. Smaller rows | Medium | Moving the snapshots out of `node_executions` needs a migration and changes what the node-activity pages read. | A migration with a backfill, the node-execution API tests, and a browser check of the Activity pages. |
 | Capture lookup | Medium | The function runs inside the commit of every captured transition. A mistake could record an event for the wrong subscriptions, miss one, or fail the commit. | The capture tests, a test that compares the old and the new function over generated subscriptions, and the whole-suite producer sweep. |
 
-What is verified so far: phase 1 is implemented and measured, with the full test suite passing on its defaults; see [phase 1 results](#phase-1-results-2026-12-07). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. Phase 2's statements and indexes were tried as prototypes in psql on 2026-12-09, see [phase 2 evidence](#phase-2-evidence-2026-12-09); they compared totals only, not membership, and no product code of phase 2 exists. No change of a later phase has been tried.
+What is verified so far: phases 1 and 2 are implemented and measured; see [phase 1 results](#phase-1-results-2026-12-07) and [phase 2 results](#phase-2-results-2026-12-09). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. Phase 2's inbox, task-management, and task-distribution statements return what the replaced ones returned over generated data, and its node-execution page what the index walk returned, in tests that compare them. Two phase 2 risks showed in measurement and were handled: the new job index made the Worker's unchanged lease statement read every queued entry, so that statement now reads the clock once, and a business-key inbox read the business key once per candidate selection, so it now reads it once. A third stays: a search that passes the limit only because the cache is cold is refused where it used to finish slowly. No change of a later phase has been tried.
 
 ### Phase 1: quick fixes (effort S, one migration)
 
@@ -477,7 +563,7 @@ What is verified so far: phase 1 is implemented and measured, with the full test
 
 ### Phase 2: reads at scale (effort M to L)
 
-Planned on 2026-12-09 from the [phase 2 evidence](#phase-2-evidence-2026-12-09), which replaces the outline's first step. No step may change who sees a task or an instance, or a total, an order, or a page.
+Planned on 2026-12-09 from the [phase 2 evidence](#phase-2-evidence-2026-12-09), which replaces the outline's first step, and implemented the same day; the [results](#phase-2-results-2026-12-09) record what was measured and what went beyond this plan. No step may change who sees a task or an instance, or a total, an order, or a page.
 
 #### Scope and decisions
 

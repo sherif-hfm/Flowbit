@@ -1,3 +1,5 @@
+using System.Data;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Flowbit.Infrastructure.Data;
 using Flowbit.Service.Abstractions;
@@ -30,6 +32,53 @@ public sealed class UnitOfWork(AppDbContext dbContext) : IUnitOfWork
         }
 
         _open.AfterCommit.Add(callback);
+    }
+
+    public async Task<IWorkflowTransaction?> BeginSnapshotReadAsync(CancellationToken cancellationToken)
+    {
+        if (dbContext.Database.CurrentTransaction is not null)
+        {
+            return null;
+        }
+
+        // Npgsql sends BEGIN with the first statement, so the snapshot costs no round trip
+        // until the commit. PostgreSQL takes it at that first statement.
+        var transaction = await dbContext.Database.BeginTransactionAsync(
+            IsolationLevel.RepeatableRead,
+            cancellationToken);
+        dbContext.InSnapshotRead = true;
+        return new SnapshotReadTransaction(transaction, dbContext);
+    }
+
+    // A snapshot read has no writes and no after-commit observations, so ending it never
+    // clears the change tracker, which may still hold the caller's committed entities.
+    private sealed class SnapshotReadTransaction(
+        IDbContextTransaction transaction,
+        AppDbContext dbContext) : IWorkflowTransaction
+    {
+        public async Task CommitAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                await transaction.CommitAsync(cancellationToken);
+            }
+            finally
+            {
+                dbContext.InSnapshotRead = false;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await transaction.DisposeAsync();
+            }
+            finally
+            {
+                dbContext.InSnapshotRead = false;
+            }
+        }
     }
 
     private sealed class EfWorkflowTransaction(

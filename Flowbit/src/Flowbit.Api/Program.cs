@@ -344,6 +344,17 @@ try
     }
     builder.Services.AddSingleton(messageDeliveryOptions);
 
+    // A search that passes this limit in PostgreSQL is refused with 400 search_too_broad. It must
+    // fire before the client's command timeout, which would otherwise report a 500 (PERF-01).
+    var searchOptions = builder.Configuration
+        .GetSection(WorkflowSearchOptions.SectionName)
+        .Get<WorkflowSearchOptions>() ?? new WorkflowSearchOptions();
+    searchOptions.Validate(FlowbitConnectionDefaults.CommandTimeoutSeconds(
+        builder.Configuration.GetConnectionString("Flowbit")
+        ?? builder.Configuration.GetConnectionString("WorkflowEngine")
+        ?? string.Empty));
+    builder.Services.AddSingleton(searchOptions);
+
     var durableProcessingOptions = builder.Configuration
         .GetSection(DurableProcessingOptions.SectionName)
         .Get<DurableProcessingOptions>() ?? new DurableProcessingOptions();
@@ -420,6 +431,21 @@ try
             Log.Warning(ex, "Workflow domain exception: {Message}", ex.Message);
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
             await context.Response.WriteAsJsonAsync(new { error = ex.Message });
+        }
+        // The exception is not logged: the cancelled statement it carries holds filter values.
+        catch (WorkflowSearchTooBroadException ex) when (!context.Response.HasStarted)
+        {
+            Log.Warning(
+                "A search on {Method} {Route} passed its limit of {TimeoutSeconds} seconds and was refused as too broad.",
+                context.Request.Method,
+                (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText ?? "an unknown route",
+                ex.TimeoutSeconds);
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                code = WorkflowSearchTooBroadException.Code,
+                error = ex.Message
+            });
         }
         catch (BusinessKeyConflictException ex)
         {

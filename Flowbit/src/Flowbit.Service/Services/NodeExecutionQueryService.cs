@@ -9,11 +9,15 @@ namespace Flowbit.Service.Services;
 /// <summary>
 /// Validates node-execution search input and resolves the caller's dynamic,
 /// read-only visibility scope. All row authorization, counting, ordering, and
-/// paging are delegated to one SQL-backed repository query.
+/// paging are delegated to one SQL-backed repository query. Both reads take one
+/// snapshot (<see cref="SnapshotReads"/>): the search's total and page agree, and
+/// the detail's visit and the variable writes attributed to it belong together,
+/// so an active visit never shows the writes of the step that completed it.
 /// </summary>
 public sealed class NodeExecutionQueryService(
     INodeExecutionQueryRepository repository,
-    IEngineSettingsRepository engineSettings) : INodeExecutionQueryService
+    IEngineSettingsRepository engineSettings,
+    IUnitOfWork? unitOfWork = null) : INodeExecutionQueryService
 {
     public const string RequiredRoleSettingKey = "NodeExecution.RequiredRole";
     public const string DefaultRequiredRole = "admin";
@@ -49,7 +53,9 @@ public sealed class NodeExecutionQueryService(
 
         var query = Normalize(request);
         var authorization = await ResolveAuthorizationAsync(actor, cancellationToken);
-        return await repository.SearchAsync(query, authorization, cancellationToken);
+        return await unitOfWork.ReadInSnapshotAsync(
+            () => repository.SearchAsync(query, authorization, cancellationToken),
+            cancellationToken);
     }
 
     public async Task<NodeExecutionDetailDto?> GetAsync(
@@ -61,7 +67,9 @@ public sealed class NodeExecutionQueryService(
         ArgumentNullException.ThrowIfNull(actor);
 
         var authorization = await ResolveAuthorizationAsync(actor, cancellationToken);
-        return await repository.GetAsync(id, authorization, cancellationToken);
+        return await unitOfWork.ReadInSnapshotAsync(
+            () => repository.GetAsync(id, authorization, cancellationToken),
+            cancellationToken);
     }
 
     private async Task<NodeExecutionAuthorization> ResolveAuthorizationAsync(

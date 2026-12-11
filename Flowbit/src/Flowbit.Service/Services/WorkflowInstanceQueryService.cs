@@ -8,14 +8,17 @@ namespace Flowbit.Service.Services;
 /// Focused query service for the instance list and advanced instance search
 /// routes. Parses query input, resolves the dynamic instance-list
 /// authorization, delegates membership/count/ordering/paging to the SQL-backed
-/// repository port, enriches the selected page, and builds summary DTOs.
+/// repository port, enriches the selected page, and builds summary DTOs. The
+/// count, page, and enrichment read one snapshot (<see cref="SnapshotReads"/>),
+/// so a row's status, positions, and variables belong together.
 /// </summary>
 public sealed class WorkflowInstanceQueryService(
     IWorkflowInstanceQueryRepository runtime,
     IWorkflowDefinitionRepository definitions,
     IWorkflowJobRepository jobs,
     IEngineSettingsRepository engineSettings,
-    IWorkflowVariableStore? workflowVariables = null) : IWorkflowInstanceQueryService
+    IWorkflowVariableStore? workflowVariables = null,
+    IUnitOfWork? unitOfWork = null) : IWorkflowInstanceQueryService
 {
     internal const string InstanceListRequiredRoleSettingKey =
         "WorkflowInstances.RequiredRole";
@@ -105,6 +108,31 @@ public sealed class WorkflowInstanceQueryService(
         var authorization = await ResolveInstanceListAuthorizationAsync(
             actor,
             cancellationToken);
+        return await unitOfWork.ReadInSnapshotAsync(
+            () => ReadInstancePageAsync(
+                status, instanceId, workflowId, workflowKey, businessKey, nodeId, nodeExternalId,
+                variableFilter, normalizedSort, authorization, cursor, includeVariables, page, pageSize,
+                cancellationToken),
+            cancellationToken);
+    }
+
+    private async Task<PagedResult<InstanceSummaryDto>> ReadInstancePageAsync(
+        string? status,
+        long? instanceId,
+        long? workflowId,
+        string? workflowKey,
+        string? businessKey,
+        int? nodeId,
+        string? nodeExternalId,
+        VariableFilterExpression? variableFilter,
+        IReadOnlyList<InstanceSortCriterion> normalizedSort,
+        InstanceListAuthorization authorization,
+        string? cursor,
+        bool includeVariables,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
         var paged = await runtime.ListInstancesAsync(
             status,
             instanceId,

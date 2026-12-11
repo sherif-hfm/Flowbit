@@ -156,6 +156,7 @@ if (purchase is not null)
         {
             "manager" => "Purchase requests parked at the manager review",
             "budget" => "Purchase requests parked at the budget check",
+            "budget-claimed" => "Purchase requests parked at the budget check, claimed",
             _ => "Purchase requests"
         }, options.PurchaseUsers,
         n => options.ParkAt is null ? RunPurchaseRequestAsync(purchase, n) : ParkPurchaseAsync(purchase, n)));
@@ -340,13 +341,24 @@ async Task<long> StartPurchaseAsync(PurchaseIds ids, int n, bool board)
 }
 
 // Leaves open work behind: a task assigned to one of 100 managers, or, after the manager's
-// approval, an unclaimed budget check that every Finance user sees in one shared pool.
+// approval, an unclaimed budget check that every Finance user sees in one shared pool. With
+// 'budget-claimed' one of ten claimants, Finance users the probes never act as, claims that check,
+// so the probes' Finance user meets pool tasks another user has claimed.
 async Task ParkPurchaseAsync(PurchaseIds ids, int n)
 {
     var instanceId = await StartPurchaseAsync(ids, n, board: false);
-    if (options.ParkAt == "budget")
+    if (options.ParkAt is "budget" or "budget-claimed")
         await ActAsync("approve", new Actor($"lt-manager-{n % 100}", ["Manager"]), instanceId, ids.Review, ids.Approve,
             new { managerComment = "Parked by the load test" }, claim: false);
+    if (options.ParkAt == "budget-claimed")
+    {
+        var claimant = new Actor($"lt-claimant-{n % 10}", ["Finance"]);
+        var found = await api.SendAsync("purchase.inboxFind", HttpMethod.Post, "api/instances/inbox/search", claimant,
+            new { instanceId, page = 1, pageSize = 50 });
+        var task = found!["items"]!.AsArray().FirstOrDefault(t => t!["currentNodeId"]!.GetValue<int>() == ids.ConfirmBudget)
+            ?? throw new InvalidOperationException($"claim: {claimant.Name} has no budget check on instance {instanceId}");
+        await api.SendAsync("purchase.claim", HttpMethod.Post, $"api/user-tasks/{task["userTaskId"]}/claim", claimant, null, write: true);
+    }
 }
 
 async Task RunPurchaseRequestAsync(PurchaseIds ids, int n)
@@ -1284,8 +1296,15 @@ async Task<int> ProbeAsync()
     var manager = new Actor("lt-manager-7", ["Manager"]);
     var finance = new Actor("lt-finance-3", ["Finance"]);
     var lead = new Actor("lt-lead-0", ["ProcurementLead"]);
+    // A role no purchase-request task has, so this inbox is empty.
+    var nobody = new Actor("lt-nobody-1", ["Auditor"]);
     var amountFilter = JsonNode.Parse("""{ "amount": { "$gte": 20000 } }""");
     var now = DateTimeOffset.UtcNow;
+    // A copied history ends where the copied run ended, so its last day can hold no visit;
+    // --probe-window names the window instead.
+    var (completedFrom, completedTo, windowLabel) = options.ProbeWindow is { } window
+        ? (window.From, window.To, $"{window.From:yyyy-MM-dd} to {window.To:yyyy-MM-dd}")
+        : (now.AddDays(-1), now, "last day");
     const string Inbox = "api/instances/inbox/search";
     const string Instances = "api/instances/search";
     const string Executions = "api/node-executions/search";
@@ -1296,13 +1315,14 @@ async Task<int> ProbeAsync()
         ("inbox: Finance, by due date", () => Post(finance, Inbox, new { sort = new[] { new { field = "dueAt", direction = "asc" } }, page = 1, pageSize = 50 })),
         ("inbox: Finance, page 100", () => Post(finance, Inbox, new { page = 100, pageSize = 50 })),
         ("inbox: Finance, amount filter", () => Post(finance, Inbox, new { variableFilter = amountFilter, page = 1, pageSize = 50 })),
+        ("inbox: an actor with no tasks", () => Post(nobody, Inbox, new { page = 1, pageSize = 50 })),
         ("instances: running", () => Post(admin, Instances, new { status = "running", page = 1, pageSize = 50 })),
         ("instances: completed", () => Post(admin, Instances, new { status = "completed", page = 1, pageSize = 50 })),
         ("instances: amount filter", () => Post(admin, Instances, new { variableFilter = amountFilter, page = 1, pageSize = 50 })),
         ("task management: open tasks", () => Post(lead, "api/user-tasks/manage/search", new { page = 1, pageSize = 50 })),
         ("node executions: active", () => Post(admin, Executions, new { statuses = new[] { "active" }, page = 1, pageSize = 50 })),
-        ("node executions: completed, last day", () => Post(admin, Executions,
-            new { statuses = new[] { "completed" }, completedFrom = now.AddDays(-1), completedTo = now, page = 1, pageSize = 50 })),
+        ($"node executions: completed, {windowLabel}", () => Post(admin, Executions,
+            new { statuses = new[] { "completed" }, completedFrom, completedTo, page = 1, pageSize = 50 })),
     };
     if (businessKey is not null)
     {
@@ -1316,6 +1336,9 @@ async Task<int> ProbeAsync()
         probes.Add(($"instance detail: {label}", () => api.SendAsync("probe", HttpMethod.Get, $"api/instances/{instanceId}", admin, null)));
         probes.Add(($"diagram history: {label}", () => api.SendAsync("probe", HttpMethod.Get, $"api/instances/{instanceId}/diagram-history", admin, null)));
     }
+
+    if (options.ProbeFilter is { Length: > 0 } filter)
+        probes = probes.Where(probe => filter.Any(text => probe.Name.Contains(text, StringComparison.OrdinalIgnoreCase))).ToList();
 
     Console.WriteLine("Flowbit read probes");
     Console.WriteLine($"  {"API:",-28}{string.Join(", ", options.ApiBases)}");
@@ -1334,7 +1357,7 @@ async Task<int> ProbeAsync()
     }
 
     Console.WriteLine();
-    Console.WriteLine($"  {"probe",-40} {"rows",10} {"p50 ms",8} {"p95 ms",8} {"max ms",8}");
+    Console.WriteLine($"  {"probe",-56} {"rows",10} {"p50 ms",8} {"p95 ms",8} {"max ms",8}");
     var errors = 0;
     foreach (var (name, call) in probes)
     {
@@ -1366,12 +1389,12 @@ async Task<int> ProbeAsync()
         if (error is not null)
         {
             errors++;
-            Console.WriteLine($"  {name,-40} error: {(error.Length > 200 ? error[..200] + "..." : error)}");
+            Console.WriteLine($"  {name,-56} error: {(error.Length > 200 ? error[..200] + "..." : error)}");
             continue;
         }
 
         var sorted = samples.OrderBy(x => x).ToArray();
-        Console.WriteLine($"  {name,-40} {rows,10} {Percentile(sorted, .5),8:F1} {Percentile(sorted, .95),8:F1} {sorted[^1],8:F1}");
+        Console.WriteLine($"  {name,-56} {rows,10} {Percentile(sorted, .5),8:F1} {Percentile(sorted, .95),8:F1} {sorted[^1],8:F1}");
     }
 
     return errors > 0 ? 1 : 0;
@@ -2471,6 +2494,8 @@ sealed record Options(
     (int Index, string Secret)[]? StubSecrets = null,
     bool Probe = false,
     int ProbeRepeat = 30,
+    (DateTimeOffset From, DateTimeOffset To)? ProbeWindow = null,
+    string[]? ProbeFilter = null,
     int CheckCopies = 0,
     bool PrintToken = false,
     string? Database = null,
@@ -2514,7 +2539,7 @@ sealed record Options(
                 "--board-share" => options with { BoardShare = Share(args[++i], "--board-share") },
                 "--no-browse" => options with { Browse = false },
                 "--starts-only" => options with { ParkAt = "manager" },
-                "--park-at" => options with { ParkAt = OneOf(args[++i], "--park-at", "manager", "budget") },
+                "--park-at" => options with { ParkAt = OneOf(args[++i], "--park-at", "manager", "budget", "budget-claimed") },
                 "--rest-mix" => options with { RestMix = OneOf(args[++i], "--rest-mix", "both", "sync", "job") },
                 "--rest-fail-share" => options with { RestFailShare = Share(args[++i], "--rest-fail-share") },
                 "--webhooks" => options with { Webhooks = Math.Min(100, Number(args[++i], "--webhooks", 0)) },
@@ -2542,6 +2567,8 @@ sealed record Options(
                 "--stub-secret" => options with { StubSecrets = [.. options.StubSecrets ?? [], StubSecret(args[++i])] },
                 "--probe" => options with { Probe = true },
                 "--probe-repeat" => options with { ProbeRepeat = Number(args[++i], "--probe-repeat", 1) },
+                "--probe-window" => options with { ProbeWindow = Window(args[++i], "--probe-window") },
+                "--probe-only" => options with { ProbeFilter = List(args[++i], "--probe-only") },
                 "--check-copies" => options with { CheckCopies = Number(args[++i], "--check-copies", 1) },
                 "--print-token" => options with { PrintToken = true },
                 "--database" => options with { Database = args[++i] },
@@ -2593,6 +2620,17 @@ sealed record Options(
     {
         var share = double.Parse(value, CultureInfo.InvariantCulture);
         return share is >= 0 and <= 1 ? share : throw new ArgumentException($"{name} must be from 0 to 1.");
+    }
+
+    // <from>,<to> as ISO 8601 times; a time without an offset is UTC.
+    private static (DateTimeOffset From, DateTimeOffset To) Window(string value, string name)
+    {
+        var parts = List(value, name);
+        if (parts.Length != 2)
+            throw new ArgumentException($"{name} needs two times, <from>,<to>.");
+        var from = DateTimeOffset.Parse(parts[0], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal).ToUniversalTime();
+        var to = DateTimeOffset.Parse(parts[1], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal).ToUniversalTime();
+        return from < to ? (from, to) : throw new ArgumentException($"{name}: <from> must be before <to>.");
     }
 
     private static string OneOf(string value, string name, params string[] allowed) =>
@@ -2661,8 +2699,9 @@ sealed record Options(
           --no-browse            Skip the purchase inbox page before each action and the final detail read
           --park-at <step>       Leave purchase requests open: 'manager' stops at the manager's review,
                                  assigned to one of 100 managers; 'budget' also approves, leaving an
-                                 unclaimed task in the Finance pool
-          --starts-only          The same as --park-at manager
+                                 unclaimed task in the Finance pool; 'budget-claimed' then has one of
+                                 ten other Finance users claim it
+          --starts-only         The same as --park-at manager
           --rest-mix <mix>       both (default), sync, or job
           --rest-fail-share <0-1> Share of REST jobs whose first call gets a 503 and retries (default: 0)
           --stub <port>          Answer the REST examples' calls and webhooks on http://127.0.0.1:<port>;
@@ -2690,6 +2729,9 @@ sealed record Options(
           --ping <n>             Only time n round trips of SELECT 1 to --database on one connection, and exit
           --probe                Only time a fixed set of reads, one at a time, and exit
           --probe-repeat <n>     Timed repeats of each probe (default: 30)
+          --probe-window <a,b>   The completed-visit window of the node-execution probe, as two ISO 8601
+                                 times (default: the last day)
+          --probe-only <a,b>     Only the probes whose names contain one of these texts
           --check-copies <n>     After sql/copy-history.sql, compare n random copies with their originals
                                  through the API, and exit; needs --database
           --print-token          Print an administrator's token for this API and exit

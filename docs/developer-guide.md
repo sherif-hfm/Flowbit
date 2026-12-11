@@ -995,6 +995,20 @@ History `actorClaims` records selected JWT claims per event; node detail `starte
 
 Capture is opt-in through `WorkflowAudit:AllowedClaims`, independently of expression access through `WorkflowContext:AllowedClaims`. Only validated caller identity supplies snapshots; clients do not send audit claims in action bodies. Deferred execution carries the captured causal snapshot through durable work rather than reconstructing it from a Worker's identity or current configuration. Older rows and older queued work are not backfilled. History claims follow workflow-history retention; node claims follow node-activity retention. See [configuration, access, and rollout](deployment.md#selected-claim-audit) and the [response schemas](api-guide.md#schema-instancehistorydto).
 
+### Search limits
+
+Instance lists and searches, inboxes, task management, task distribution, and node-execution searches count and page in PostgreSQL under a time limit, 15 seconds by default (`WorkflowSearch:TimeoutSeconds`). A search that passes it returns `400` with `{"code":"search_too_broad","error":"..."}` instead of running until the connection times out. Branch on the code:
+
+- **Narrow the search when a person asked for it.** Show the message, and offer more selectors: a workflow key or version, a business key, a node, a status, or a shorter time range. Totals stay exact, so a narrower search also counts faster.
+- **Retry an unattended read later, not at once.** A search that usually finishes can pass the limit while the database is busy. Retry it once after a pause, and report it if it fails again.
+- **Do not page around it.** Each page counts the whole match again, so a later page of the same search takes as long.
+
+Ordinary worklists stay well inside the limit: an inbox selects the actor's own and pool tasks through indexes, and searches narrowed to one instance or business key read only those. The limit protects wide searches over all history, such as every visit completed in a month. See the [API reference](api-guide.md#search-time-limit).
+
+### Wait for a state by polling detail
+
+Instance detail, the instance and task lists, and node-execution reads each come from one database snapshot ([consistent reads](api-guide.md#consistent-reads)). So when a test or an integration polls `GET /api/instances/{id}` until a token reaches a node, the variables, history, and multi-instance progress in that same response already include what the step that moved the token wrote. There is no need to poll again for them. Values from two different requests can still come from two different moments.
+
 ### Recorded instance diagram history
 
 Read `GET /api/instances/{id}/diagram-history` only when a consumer needs the
@@ -1282,6 +1296,7 @@ Inspect HTTP status **and** the response contract. A successful transport respon
 
 | Result | Client behavior |
 | --- | --- |
+| `400` `search_too_broad` | A list or search did not finish within its time limit and changed nothing. Narrow it, or retry an unattended read later; see [search limits](#search-limits). |
 | `400` | Show the validation/domain error and correct the request or workflow state. Some authored role mismatches also use this status. Do not classify every `400` as malformed JSON. Text with a null character (U+0000) is refused this way too, because PostgreSQL cannot store it; strip the character before sending, since repeating the request cannot succeed. |
 | `401` | Obtain valid credentials or correct the configured actor claim. A message client must correct its message credentials, not acquire a user JWT. |
 | `403` | The authenticated caller lacks the endpoint's required authority. Repeating the same request will not add it. |

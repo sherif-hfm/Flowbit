@@ -9,8 +9,11 @@ namespace Flowbit.Service.Services;
 /// <summary>
 /// Scoped instance detail and execution projection service. It reuses the
 /// caller's scoped runtime/definition repositories so projection reads see
-/// flushed state inside any ambient transaction, and it never creates,
-/// commits, disposes, or suppresses that transaction.
+/// flushed state inside any ambient transaction, and it never commits,
+/// disposes, or suppresses that transaction. Without one, the detail reads in
+/// a repeatable-read snapshot of its own (<see cref="SnapshotReads"/>),
+/// because it is many statements and a transition committing between them
+/// would otherwise show the new positions beside the old variables.
 /// </summary>
 internal sealed class WorkflowInstanceProjectionService(
     IWorkflowRuntimeRepository runtime,
@@ -19,7 +22,8 @@ internal sealed class WorkflowInstanceProjectionService(
     IWorkflowVariableStore? workflowVariables = null,
     ICallActivityRepository? callActivities = null,
     IAutomaticMultiInstanceRepository? automaticMultiInstances = null,
-    ISignalSubscriptionRepository? signalSubscriptions = null) : IWorkflowInstanceProjectionService
+    ISignalSubscriptionRepository? signalSubscriptions = null,
+    IUnitOfWork? unitOfWork = null) : IWorkflowInstanceProjectionService
 {
     private static readonly JsonSerializerOptions InstanceVariableUpdateJsonOptions =
         new(JsonSerializerDefaults.Web);
@@ -215,7 +219,10 @@ internal sealed class WorkflowInstanceProjectionService(
                 pair.Value.ChildInstanceId));
     }
 
-    public async Task<InstanceDetailDto?> GetDetailAsync(long instanceId, CancellationToken cancellationToken)
+    public Task<InstanceDetailDto?> GetDetailAsync(long instanceId, CancellationToken cancellationToken) =>
+        unitOfWork.ReadInSnapshotAsync(() => ReadDetailAsync(instanceId, cancellationToken), cancellationToken);
+
+    private async Task<InstanceDetailDto?> ReadDetailAsync(long instanceId, CancellationToken cancellationToken)
     {
         var instance = await runtime.GetInstanceAsync(instanceId, cancellationToken);
         if (instance is null)

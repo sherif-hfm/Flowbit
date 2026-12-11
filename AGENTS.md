@@ -583,6 +583,55 @@ Storage follows the hybrid design:
   when a partial index starts with the key's columns, as
   `IX_gateway_executions_InstanceId` showed (PERF-01); declare a full index when
   the key is read without the partial predicate.
+- **Reads at scale (PERF-01 phase 2).** The inbox is one statement for its total and
+  page. Its `task_candidates` stage selects through indexes every active task the
+  actor could see (assigned to the actor, unassigned with one of the actor's roles
+  through `IX_user_tasks_open_pool_roles` on `flowbit.lower_text_array("Roles")`,
+  unassigned with none through `IX_user_tasks_open_pool_no_roles`, or owned by a
+  delegator), then `base_candidates` applies `BuildInboxWhere`'s whole `WHERE`
+  unchanged, so a candidate set may be wider than the result but never narrower.
+  The selections stay disjoint for `UNION ALL`, and instance and business-key filters
+  narrow each of them. A new way to own a task must add a selection there;
+  `InboxStatementComparisonTests` compares the statement with the replaced ones
+  (`ReferenceTaskStatements`), and the reference is retired with the next change of an
+  inbox rule. Task management decides its manager-role check once per definition
+  version. Test an optional multi-instance execution with
+  `ut."MultiInstanceExecutionId" IS NULL`, not `mie."Id" IS NULL` after the left join,
+  whose estimate made PostgreSQL join every open task one at a time. The node-execution search
+  sorts the set of matches for a page when it has at most 2,000,000. `SearchReadScope`
+  bounds the count and page of the inbox, task management, task distribution, the
+  instance list, and the node-execution search with `SET LOCAL statement_timeout`
+  (`WorkflowSearch:TimeoutSeconds`, 15 by default, below the connection's command
+  timeout) and turns a cancelled statement into `400 search_too_broad`; a new search
+  over unbounded data belongs in it. `IX_workflow_jobs_queued_due` serves the
+  Worker's wake-up and queue statistics; compare a due time with
+  `(SELECT clock_timestamp())`, never with `clock_timestamp()` itself, where an index
+  should bound the scan.
+- **Snapshot reads.** A read whose response is built from several statements runs in
+  one repeatable-read snapshot through `SnapshotReads.ReadInSnapshotAsync`
+  (`IUnitOfWork.BeginSnapshotReadAsync`): instance detail (`GetDetailAsync`), the
+  instance list and search, task management and task distribution with their searches,
+  and the node-execution search and detail. Without it, a transition committing between
+  the statements showed an instance's new positions beside its old variables, which
+  broke acceptance scenarios that polled detail. Inside a caller's transaction the read
+  shares it: the engine reads detail there only while holding the instance's lock. A
+  command that returns detail (start, take flow, claim, reactivation, version change, an
+  administrative action) reads it after its commit, in a snapshot. The snapshot takes no
+  lock and writes nothing, its `BEGIN` travels with the first statement, and ending it
+  never clears the change tracker. `SearchReadScope` and `CustomPlanScope` treat it as a
+  caller's transaction and set their `SET LOCAL` values back afterwards. The inbox is not
+  in it: its tasks, their instances' values, and its total are one statement.
+  - **A snapshot is not a locking transaction.** `AppDbContext.InSnapshotRead` is true
+    while one is open. A repository that trusts tracked entities because "a transaction is
+    open" must test `AppDbContext.InLockingTransaction`, never `CurrentTransaction`:
+    `ListComplexGatewayStatesAsync` returned no states to a snapshot read whose instance
+    was still tracked. The runtime reads that lay tracked entities over stored rows do so
+    through `TrackedOverlay`, which is empty in a snapshot, because what a command still
+    tracks is only as new as its commit and the snapshot may be newer.
+  - **Tests.** `InstanceProjectionTests` holds a lock between two of a read's statements
+    and commits a transition there; `SnapshotReadCoverageTests` checks that every
+    statement of each route runs in one repeatable-read transaction. A new read that
+    pairs rows from separate statements belongs in the snapshot and in that test.
 
 - Workflow definitions are immutable/versioned JSONB snapshots in
   `workflow_definitions`. Each row also carries `WorkflowKey`, an indexed string

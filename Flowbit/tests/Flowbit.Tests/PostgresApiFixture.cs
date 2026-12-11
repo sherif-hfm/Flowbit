@@ -481,12 +481,20 @@ public sealed class ApiDbCommandCounter : DbCommandInterceptor
     private int _captureReaderCommandTexts;
     private readonly ConcurrentQueue<string> _readerCommandTexts = new();
     private readonly ConcurrentQueue<string> _nonQueryCommandTexts = new();
+    private readonly ConcurrentQueue<ReaderCommandTransaction?> _readerCommandTransactions = new();
 
     public int ReaderCommands => Volatile.Read(ref _readerCommands);
     public IReadOnlyList<string> ReaderCommandTexts => _readerCommandTexts.ToArray();
 
     /// <summary>Statements without a result set, such as EF's ExecuteUpdate, captured with the reader texts.</summary>
     public IReadOnlyList<string> NonQueryCommandTexts => _nonQueryCommandTexts.ToArray();
+
+    /// <summary>
+    /// The transaction each captured reader command ran in, in order, or null for a command
+    /// outside one. Captured with the reader texts.
+    /// </summary>
+    public IReadOnlyList<ReaderCommandTransaction?> ReaderCommandTransactions =>
+        _readerCommandTransactions.ToArray();
 
     public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
         DbCommand command,
@@ -506,6 +514,7 @@ public sealed class ApiDbCommandCounter : DbCommandInterceptor
         Interlocked.Exchange(ref _readerCommands, 0);
         _readerCommandTexts.Clear();
         _nonQueryCommandTexts.Clear();
+        _readerCommandTransactions.Clear();
         Volatile.Write(
             ref _captureReaderCommandTexts,
             captureReaderCommandTexts ? 1 : 0);
@@ -521,7 +530,14 @@ public sealed class ApiDbCommandCounter : DbCommandInterceptor
         if (Volatile.Read(ref _captureReaderCommandTexts) != 0)
         {
             _readerCommandTexts.Enqueue(command.CommandText);
+            // Read the level now: a finished transaction no longer reports it.
+            _readerCommandTransactions.Enqueue(command.Transaction is { } transaction
+                ? new ReaderCommandTransaction(transaction, transaction.IsolationLevel)
+                : null);
         }
         return ValueTask.FromResult(result);
     }
 }
+
+/// <summary>The transaction a reader command ran in and the isolation level it had then.</summary>
+public sealed record ReaderCommandTransaction(DbTransaction Transaction, IsolationLevel IsolationLevel);

@@ -4070,6 +4070,10 @@ namespace Flowbit.Infrastructure.Data.Migrations
 
                     b.HasIndex("InstanceId", "Status", "CompletedAt", "Id");
 
+                    b.HasIndex(new[] { "UpdatedAt", "Id" }, "IX_user_tasks_open_pool_no_roles")
+                        .IsDescending()
+                        .HasFilter("\"Status\" = 'active' AND \"Assignee\" IS NULL AND cardinality(\"Roles\") = 0");
+
                     b.ToTable("user_tasks", "flowbit");
                 });
 
@@ -5795,6 +5799,9 @@ namespace Flowbit.Infrastructure.Data.Migrations
                         .HasFilter("\"Status\" IN ('running', 'resultReady') AND \"LeaseExpiresAt\" IS NOT NULL");
 
                     b.HasIndex(new[] { "MultiInstanceExecutionId" }, "IX_workflow_jobs_MultiInstanceExecutionId");
+
+                    b.HasIndex(new[] { "DueAt", "Id" }, "IX_workflow_jobs_queued_due")
+                        .HasFilter("\"Status\" IN ('queued', 'retry')");
 
                     b.ToTable("workflow_jobs", "flowbit", t =>
                         {

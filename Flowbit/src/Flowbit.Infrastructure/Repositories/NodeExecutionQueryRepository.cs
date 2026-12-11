@@ -14,9 +14,24 @@ namespace Flowbit.Infrastructure.Repositories;
 /// clause, so authorization is applied before the authoritative count, order,
 /// and page. List projection is performed in one bounded query after the count.
 /// </summary>
-public sealed class NodeExecutionQueryRepository(AppDbContext dbContext)
+public sealed class NodeExecutionQueryRepository(
+    AppDbContext dbContext,
+    WorkflowSearchOptions? searchOptions = null)
     : INodeExecutionQueryRepository
 {
+    /// <summary>
+    /// The most matches for which a page is taken from the sorted set of all matches rather than
+    /// by walking the index of the requested order (PERF-01).
+    /// </summary>
+    /// <remarks>
+    /// A walk finds a page soon when matches are spread over the order, but the visits of a time
+    /// window lie together, so a walk from the newest visit passed every visit newer than the
+    /// window: 9.1 seconds for a page of a 27-day window holding 1.25 million visits. Sorting the
+    /// matches costs what they number, about as much as the count. Past this many matches a walk
+    /// meets a page soon, unless all of them lie at the far end, which the search limit bounds.
+    /// </remarks>
+    internal const long DefaultSortedPageThreshold = 2_000_000;
+
     private const string DurationSql =
         """EXTRACT(EPOCH FROM (COALESCE(ne."CompletedAt", @asOf) - ne."StartedAt")) * 1000""";
 
@@ -31,6 +46,26 @@ public sealed class NodeExecutionQueryRepository(AppDbContext dbContext)
         LEFT JOIN flowbit.multi_instance_executions mie
           ON mie."Id" = ne."MultiInstanceExecutionId"
         """;
+
+    // The page's rows, joined as FromSql joins them, starting from the ids the sorted set chose.
+    private const string PageFromSql = """
+        FROM page_ids page
+        JOIN flowbit.node_executions ne
+          ON ne."Id" = page."Id"
+        JOIN flowbit.workflow_instances w
+          ON w."Id" = ne."InstanceId"
+        JOIN flowbit.workflow_definitions d
+          ON d."Id" = ne."WorkflowDefinitionId"
+        LEFT JOIN flowbit.user_tasks ut
+          ON ut."Id" = ne."UserTaskId"
+        LEFT JOIN flowbit.multi_instance_executions mie
+          ON mie."Id" = ne."MultiInstanceExecutionId"
+        """;
+
+    private readonly WorkflowSearchOptions searchOptions = searchOptions ?? new WorkflowSearchOptions();
+
+    /// <summary>See <see cref="DefaultSortedPageThreshold"/>; tests force either page shape.</summary>
+    internal long SortedPageThreshold { get; init; } = DefaultSortedPageThreshold;
 
     private const string ProjectionSql = """
         SELECT ne."Id" AS "Id",
@@ -114,47 +149,86 @@ public sealed class NodeExecutionQueryRepository(AppDbContext dbContext)
     {
         var asOf = DateTimeOffset.UtcNow;
         var (where, arguments) = BuildWhere(query, authorization, asOf);
-        // A generic plan of these statements was much slower on a large database (PERF-01).
-        return await CustomPlanScope.RunAsync(dbContext, async ct =>
-        {
-            var totalCount = await dbContext.Database
-                .SqlQueryRaw<long>(
-                    $"SELECT COUNT(*) AS \"Value\" {FromSql} {where}",
-                    BuildParameters(arguments))
-                .SingleAsync(ct);
-
-            if (totalCount == 0)
+        // The search limit bounds both statements; a generic plan of them was much slower on a
+        // large database, so they plan for their own values (PERF-01).
+        return await SearchReadScope.RunAsync(dbContext, searchOptions, scoped =>
+            CustomPlanScope.RunAsync(dbContext, async ct =>
             {
+                var totalCount = await dbContext.Database
+                    .SqlQueryRaw<long>(
+                        $"SELECT COUNT(*) AS \"Value\" {FromSql} {where}",
+                        BuildParameters(arguments))
+                    .SingleAsync(ct);
+
+                if (totalCount == 0)
+                {
+                    return new PagedResult<NodeExecutionSummaryDto>(
+                        [],
+                        query.Page,
+                        query.PageSize,
+                        totalCount);
+                }
+
+                var pageArguments = new List<(string Name, object Value)>(arguments)
+                {
+                    ("take", query.PageSize),
+                    ("skip", (long)(query.Page - 1) * query.PageSize)
+                };
+                var orderBy = BuildOrderBy(query.Sort);
+                var pageSql = totalCount <= SortedPageThreshold
+                    ? $"""
+                        {BuildSortedPageIds(query.Sort, where)}
+                        {ProjectionSql}
+                        {PageFromSql}
+                        ORDER BY {orderBy}
+                        """
+                    : $"""
+                        {ProjectionSql}
+                        {FromSql}
+                        {where}
+                        ORDER BY {orderBy}
+                        LIMIT @take OFFSET @skip
+                        """;
+                var rows = await dbContext.Database
+                    .SqlQueryRaw<NodeExecutionPageRow>(pageSql, BuildParameters(pageArguments))
+                    .ToListAsync(ct);
+
                 return new PagedResult<NodeExecutionSummaryDto>(
-                    [],
+                    rows.Select(ToSummary).ToList(),
                     query.Page,
                     query.PageSize,
                     totalCount);
-            }
+            }, scoped), cancellationToken);
+    }
 
-            var pageArguments = new List<(string Name, object Value)>(arguments)
-            {
-                ("take", query.PageSize),
-                ("skip", (long)(query.Page - 1) * query.PageSize)
-            };
-            var rows = await dbContext.Database
-                .SqlQueryRaw<NodeExecutionPageRow>(
-                    $"""
-                    {ProjectionSql}
-                    {FromSql}
-                    {where}
-                    ORDER BY {BuildOrderBy(query.Sort)}
-                    LIMIT @take OFFSET @skip
-                    """,
-                    BuildParameters(pageArguments))
-                .ToListAsync(ct);
-
-            return new PagedResult<NodeExecutionSummaryDto>(
-                rows.Select(ToSummary).ToList(),
-                query.Page,
-                query.PageSize,
-                totalCount);
-        }, cancellationToken);
+    // The ids of the page, taken from every match with its sort keys, sorted as BuildOrderBy
+    // sorts. The set is materialized so that PostgreSQL reads the matches through the filter's
+    // own indexes rather than walking the index of the order.
+    private static string BuildSortedPageIds(
+        IReadOnlyList<NodeExecutionSortCriterion> sort,
+        StringBuilder where)
+    {
+        var keys = SortKeys(sort);
+        var keyColumns = string.Join(
+            ",\n           ",
+            keys.Select((key, index) => $"{key.Column} AS sort_key_{index}"));
+        var keyOrder = string.Join(
+            ", ",
+            keys.Select((key, index) => $"matched.sort_key_{index} {key.Direction} NULLS LAST"));
+        return $"""
+            WITH matched AS MATERIALIZED (
+                SELECT ne."Id",
+                       {keyColumns}
+                {FromSql}
+                {where}
+            ),
+            page_ids AS MATERIALIZED (
+                SELECT matched."Id"
+                FROM matched
+                ORDER BY {keyOrder}
+                LIMIT @take OFFSET @skip
+            )
+            """;
     }
 
     public async Task<NodeExecutionDetailDto?> GetAsync(
@@ -514,7 +588,11 @@ public sealed class NodeExecutionQueryRepository(AppDbContext dbContext)
         }
     }
 
-    private static string BuildOrderBy(IReadOnlyList<NodeExecutionSortCriterion> sort)
+    private static string BuildOrderBy(IReadOnlyList<NodeExecutionSortCriterion> sort) =>
+        string.Join(", ", SortKeys(sort).Select(key => $"{key.Column} {key.Direction} NULLS LAST"));
+
+    private static IReadOnlyList<(string Column, string Direction)> SortKeys(
+        IReadOnlyList<NodeExecutionSortCriterion> sort)
     {
         var criteria = sort.Count == 0
             ?
@@ -528,7 +606,7 @@ public sealed class NodeExecutionQueryRepository(AppDbContext dbContext)
             ]
             : sort;
 
-        var parts = criteria.Select(criterion =>
+        return criteria.Select(criterion =>
         {
             var column = criterion.Field switch
             {
@@ -555,9 +633,8 @@ public sealed class NodeExecutionQueryRepository(AppDbContext dbContext)
                     criterion.Direction,
                     "Unsupported sort direction.")
             };
-            return $"{column} {direction} NULLS LAST";
-        });
-        return string.Join(", ", parts);
+            return (column, direction);
+        }).ToList();
     }
 
     private static NpgsqlParameter[] BuildParameters(

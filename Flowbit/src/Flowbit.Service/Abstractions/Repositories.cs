@@ -1036,4 +1036,14 @@ public interface IUnitOfWork
     /// transaction it runs at once. Use it for observation only, never for writes.
     /// </summary>
     void AfterCommit(Action callback) => callback();
+
+    /// <summary>
+    /// Starts a repeatable-read transaction, so that a read made of several statements sees
+    /// one snapshot of the database, or returns <see langword="null"/> when a transaction is
+    /// already open, which the read then shares. Commit the returned transaction when the read
+    /// ends. It writes nothing, takes no lock, and never discards tracked state, so disposing it
+    /// uncommitted only ends the snapshot. Without a database the default starts nothing.
+    /// </summary>
+    Task<IWorkflowTransaction?> BeginSnapshotReadAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<IWorkflowTransaction?>(null);
 }

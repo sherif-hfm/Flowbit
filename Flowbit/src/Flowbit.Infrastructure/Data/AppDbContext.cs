@@ -16,6 +16,19 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
 
     internal const string CronNotCompletedConstraintSql = "\"ScheduleKind\" <> 'cron' OR \"Status\" <> 'completed'";
 
+    /// <summary>
+    /// True while the open transaction is a snapshot read (<c>IUnitOfWork.BeginSnapshotReadAsync</c>).
+    /// It holds no lock, so a repository must not read "a transaction is open" as "the caller
+    /// locked and tracked these rows".
+    /// </summary>
+    internal bool InSnapshotRead { get; set; }
+
+    /// <summary>
+    /// True inside a transaction that may hold row locks: any open transaction except a snapshot
+    /// read. Only there can tracked entities stand in for the stored rows.
+    /// </summary>
+    internal bool InLockingTransaction => Database.CurrentTransaction is not null && !InSnapshotRead;
+
     public DbSet<LocalUserEntity> LocalUsers => Set<LocalUserEntity>();
     public DbSet<UserAttributeEntity> UserAttributes => Set<UserAttributeEntity>();
     public DbSet<LocalRefreshSessionEntity> LocalRefreshSessions => Set<LocalRefreshSessionEntity>();
@@ -852,6 +865,13 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             entity.HasIndex(e => new { e.MultiInstanceExecutionId, e.ItemIndex }).IsUnique();
             entity.HasIndex(e => e.Roles).HasMethod("gin");
             entity.HasIndex(e => e.InboxVisibilityConditionId);
+            // The inbox's selection of open pool tasks without roles, which every actor sees
+            // (PERF-01). Its partner for pool tasks with roles, IX_user_tasks_open_pool_roles, is
+            // a GIN index on an expression, which EF cannot express; AddInboxPoolIndexes builds
+            // both concurrently.
+            entity.HasIndex(e => new { e.UpdatedAt, e.Id }, "IX_user_tasks_open_pool_no_roles")
+                .IsDescending(true, true)
+                .HasFilter("\"Status\" = 'active' AND \"Assignee\" IS NULL AND cardinality(\"Roles\") = 0");
             entity.HasOne(e => e.Instance)
                 .WithMany(e => e.UserTasks)
                 .HasForeignKey(e => e.InstanceId)
@@ -2780,6 +2800,12 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             entity.HasIndex(e => new { e.QueueClass, e.Status, e.LeaseExpiresAt, e.Id })
                 .HasDatabaseName("IX_workflow_jobs_expired_lease_class")
                 .HasFilter("\"Status\" IN ('running', 'resultReady') AND \"LeaseExpiresAt\" IS NOT NULL");
+            // The earliest due time of queued jobs, for the Worker's wake-up and the queue
+            // statistics (PERF-01): the index above leads with the queue class and priority, so
+            // with 150,000 future timer jobs each poll read every job. AddQueuedJobDueIndex builds
+            // it concurrently.
+            entity.HasIndex(e => new { e.DueAt, e.Id }, "IX_workflow_jobs_queued_due")
+                .HasFilter("\"Status\" IN ('queued', 'retry')");
             entity.HasIndex(e => new { e.InstanceId, e.Status, e.Id });
             entity.HasIndex(e => new { e.TokenId, e.Status, e.Id });
             entity.HasIndex(e => new { e.WorkflowDefinitionId, e.Status, e.Id });

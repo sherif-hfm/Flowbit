@@ -2474,24 +2474,30 @@ public sealed partial class WorkflowEngineService(
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 200);
         var normalizedOwnership = NormalizeTaskOwnershipFilter(ownership);
+        var variableFilter = VariableFilterParser.FromLegacy(WorkflowQueryInputParser.ParseVariableFilters(variables));
+        var normalizedStatus = NormalizeManagedTaskStatus(status);
 
-        var paged = await runtime.ListManageableUserTasksAsync(
-            NormalizeRoles(actor.Roles),
-            taskId,
-            instanceId,
-            workflowId,
-            workflowKey,
-            businessKey,
-            nodeId,
-            nodeExternalId,
-            owner,
-            normalizedOwnership,
-            VariableFilterParser.FromLegacy(WorkflowQueryInputParser.ParseVariableFilters(variables)),
-            page,
-            pageSize,
-            cancellationToken,
-            NormalizeManagedTaskStatus(status));
-        return await BuildManagedUserTaskPageAsync(paged, cancellationToken, actor);
+        // A task and its instance are read by separate statements, so they read one snapshot.
+        return await unitOfWork.ReadInSnapshotAsync(async () =>
+        {
+            var paged = await runtime.ListManageableUserTasksAsync(
+                NormalizeRoles(actor.Roles),
+                taskId,
+                instanceId,
+                workflowId,
+                workflowKey,
+                businessKey,
+                nodeId,
+                nodeExternalId,
+                owner,
+                normalizedOwnership,
+                variableFilter,
+                page,
+                pageSize,
+                cancellationToken,
+                normalizedStatus);
+            return await BuildManagedUserTaskPageAsync(paged, cancellationToken, actor);
+        }, cancellationToken);
     }
 
     public async Task<PagedResult<ManagedUserTaskDto>> SearchManageableUserTasksAsync(
@@ -2502,23 +2508,29 @@ public sealed partial class WorkflowEngineService(
         ArgumentNullException.ThrowIfNull(request);
         var page = Math.Max(1, request.Page ?? 1);
         var pageSize = Math.Clamp(request.PageSize ?? 50, 1, 200);
-        var paged = await runtime.ListManageableUserTasksAsync(
-            NormalizeRoles(actor.Roles),
-            request.TaskId,
-            request.InstanceId,
-            request.WorkflowId,
-            request.WorkflowKey,
-            request.BusinessKey,
-            request.NodeId,
-            request.NodeExternalId,
-            request.Owner,
-            NormalizeTaskOwnershipFilter(request.Ownership),
-            VariableFilterParser.Parse(request.VariableFilter),
-            page,
-            pageSize,
-            cancellationToken,
-            NormalizeManagedTaskStatus(request.Status));
-        return await BuildManagedUserTaskPageAsync(paged, cancellationToken, actor);
+        var ownership = NormalizeTaskOwnershipFilter(request.Ownership);
+        var variableFilter = VariableFilterParser.Parse(request.VariableFilter);
+        var status = NormalizeManagedTaskStatus(request.Status);
+        return await unitOfWork.ReadInSnapshotAsync(async () =>
+        {
+            var paged = await runtime.ListManageableUserTasksAsync(
+                NormalizeRoles(actor.Roles),
+                request.TaskId,
+                request.InstanceId,
+                request.WorkflowId,
+                request.WorkflowKey,
+                request.BusinessKey,
+                request.NodeId,
+                request.NodeExternalId,
+                request.Owner,
+                ownership,
+                variableFilter,
+                page,
+                pageSize,
+                cancellationToken,
+                status);
+            return await BuildManagedUserTaskPageAsync(paged, cancellationToken, actor);
+        }, cancellationToken);
     }
 
     public async Task<PagedResult<ManagedUserTaskDto>?> ListDistributableUserTasksAsync(
@@ -2547,22 +2559,27 @@ public sealed partial class WorkflowEngineService(
 
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 200);
-        var paged = await runtime.ListDistributableUserTasksAsync(
-            authorization.Workflow.WorkflowKey,
-            taskId,
-            instanceId,
-            workflowId,
-            businessKey,
-            nodeId,
-            nodeExternalId,
-            owner,
-            NormalizeTaskOwnershipFilter(ownership),
-            VariableFilterParser.FromLegacy(WorkflowQueryInputParser.ParseVariableFilters(variables)),
-            includeVariables,
-            page,
-            pageSize,
-            cancellationToken);
-        return await BuildManagedUserTaskPageAsync(paged, cancellationToken, distribution: true);
+        var normalizedOwnership = NormalizeTaskOwnershipFilter(ownership);
+        var variableFilter = VariableFilterParser.FromLegacy(WorkflowQueryInputParser.ParseVariableFilters(variables));
+        return await unitOfWork.ReadInSnapshotAsync<PagedResult<ManagedUserTaskDto>?>(async () =>
+        {
+            var paged = await runtime.ListDistributableUserTasksAsync(
+                authorization.Workflow.WorkflowKey,
+                taskId,
+                instanceId,
+                workflowId,
+                businessKey,
+                nodeId,
+                nodeExternalId,
+                owner,
+                normalizedOwnership,
+                variableFilter,
+                includeVariables,
+                page,
+                pageSize,
+                cancellationToken);
+            return await BuildManagedUserTaskPageAsync(paged, cancellationToken, distribution: true);
+        }, cancellationToken);
     }
 
     public async Task<PagedResult<ManagedUserTaskDto>?> SearchDistributableUserTasksAsync(
@@ -2579,22 +2596,27 @@ public sealed partial class WorkflowEngineService(
             return null;
         }
 
-        var paged = await runtime.ListDistributableUserTasksAsync(
-            authorization.Workflow.WorkflowKey,
-            request.TaskId,
-            request.InstanceId,
-            request.WorkflowId,
-            request.BusinessKey,
-            request.NodeId,
-            request.NodeExternalId,
-            request.Owner,
-            NormalizeTaskOwnershipFilter(request.Ownership),
-            VariableFilterParser.Parse(request.VariableFilter),
-            request.IncludeVariables ?? false,
-            Math.Max(1, request.Page ?? 1),
-            Math.Clamp(request.PageSize ?? 50, 1, 200),
-            cancellationToken);
-        return await BuildManagedUserTaskPageAsync(paged, cancellationToken, distribution: true);
+        var ownership = NormalizeTaskOwnershipFilter(request.Ownership);
+        var variableFilter = VariableFilterParser.Parse(request.VariableFilter);
+        return await unitOfWork.ReadInSnapshotAsync<PagedResult<ManagedUserTaskDto>?>(async () =>
+        {
+            var paged = await runtime.ListDistributableUserTasksAsync(
+                authorization.Workflow.WorkflowKey,
+                request.TaskId,
+                request.InstanceId,
+                request.WorkflowId,
+                request.BusinessKey,
+                request.NodeId,
+                request.NodeExternalId,
+                request.Owner,
+                ownership,
+                variableFilter,
+                request.IncludeVariables ?? false,
+                Math.Max(1, request.Page ?? 1),
+                Math.Clamp(request.PageSize ?? 50, 1, 200),
+                cancellationToken);
+            return await BuildManagedUserTaskPageAsync(paged, cancellationToken, distribution: true);
+        }, cancellationToken);
     }
 
     public Task<UserTaskAssignmentAckDto?> AssignUserTaskAsync(

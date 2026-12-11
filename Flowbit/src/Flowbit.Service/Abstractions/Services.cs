@@ -94,6 +94,49 @@ public sealed class MessageDeliveryOptions
     public int MaxPayloadBytes { get; set; } = 1_048_576;
 }
 
+/// <summary>
+/// The time a search may run in PostgreSQL before it is refused as too broad (PERF-01).
+/// </summary>
+/// <remarks>
+/// It bounds the count and page statements of the inbox, task management, task distribution,
+/// the instance list, and the node-execution search, each with its <c>GET</c> list route and its
+/// <c>POST</c> search route. PostgreSQL cancels a statement that passes it, and the API answers
+/// <c>400</c> with the code <c>search_too_broad</c> instead of a <c>500</c>.
+/// </remarks>
+public sealed class WorkflowSearchOptions
+{
+    public const string SectionName = "WorkflowSearch";
+
+    public const int DefaultTimeoutSeconds = 15;
+
+    public const int MinimumTimeoutSeconds = 1;
+
+    public const int MaximumTimeoutSeconds = 25;
+
+    public int TimeoutSeconds { get; set; } = DefaultTimeoutSeconds;
+
+    /// <summary>
+    /// Refuses a limit outside 1 to 25 seconds, or one that is not below the connection's
+    /// <c>Command Timeout</c>, so PostgreSQL's limit always fires before the client's.
+    /// </summary>
+    /// <param name="commandTimeoutSeconds">The connection string's command timeout; 0 means none.</param>
+    public void Validate(int commandTimeoutSeconds)
+    {
+        if (TimeoutSeconds is < MinimumTimeoutSeconds or > MaximumTimeoutSeconds)
+        {
+            throw new InvalidOperationException(
+                $"{SectionName}:TimeoutSeconds must be from {MinimumTimeoutSeconds} to {MaximumTimeoutSeconds}.");
+        }
+
+        if (commandTimeoutSeconds > 0 && TimeoutSeconds >= commandTimeoutSeconds)
+        {
+            throw new InvalidOperationException(
+                $"{SectionName}:TimeoutSeconds ({TimeoutSeconds}) must be below the database connection's "
+                + $"Command Timeout ({commandTimeoutSeconds}), so PostgreSQL stops a broad search before the client does.");
+        }
+    }
+}
+
 public interface IWorkflowDefinitionService
 {
     Task<IReadOnlyList<WorkflowSummaryDto>> ListLatestAsync(CancellationToken cancellationToken);

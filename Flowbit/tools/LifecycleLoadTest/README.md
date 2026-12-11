@@ -559,6 +559,16 @@ dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --duration 
 Each probe reports the rows it found (the total count where the API returns
 one) and its median, p95, and slowest time over `--probe-repeat` requests.
 
+The probes include an actor with no tasks, whose role no task has. Two options
+fit the probes to a database. A copied history ends where its copied run
+ended, so its last day can hold no visit: `--probe-window` names the
+node-execution probe's window instead, for example
+`--probe-window 2026-09-04,2026-10-01`. `--probe-only inbox,task` runs only the
+probes whose names contain one of the texts. `--park-at budget-claimed` parks at
+the budget check like `budget`, then has one of ten users named `lt-claimant-<n>`,
+who hold the Finance role, claim each task, so the Finance probes meet pool
+tasks claimed by someone else.
+
 ## Months of history
 
 Run real purchase requests first, for as long as you can, then multiply them
@@ -662,7 +672,8 @@ job already keeps busy cannot deliver faster with more.
 --no-browse            Skip the purchase inbox page before each action and the final detail read
 --park-at <step>       Leave purchase requests open: 'manager' stops at the manager's review,
                        assigned to one of 100 managers; 'budget' also approves, leaving an
-                       unclaimed task in the Finance pool
+                       unclaimed task in the Finance pool; 'budget-claimed' then has one of
+                       ten other Finance users claim it
 --starts-only          The same as --park-at manager
 --rest-mix <mix>       both (default), sync, or job
 --rest-fail-share <0-1> Share of REST jobs whose first call gets a 503 and retries (default: 0)
@@ -691,6 +702,9 @@ job already keeps busy cannot deliver faster with more.
 --ping <n>             Only time n round trips of SELECT 1 to --database on one connection, and exit
 --probe                Only time a fixed set of reads, one at a time, and exit
 --probe-repeat <n>     Timed repeats of each probe (default: 30)
+--probe-window <a,b>   The completed-visit window of the node-execution probe, as two ISO 8601
+                       times (default: the last day)
+--probe-only <a,b>     Only the probes whose names contain one of these texts
 --check-copies <n>     After sql/copy-history.sql, compare n random copies with their originals
                        through the API, and exit; needs --database
 --print-token          Print an administrator's token for this API and exit
