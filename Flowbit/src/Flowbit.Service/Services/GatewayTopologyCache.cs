@@ -25,7 +25,11 @@ internal static class GatewayTopologyCache
                 : new CacheEntry(new GatewayTopologyIndex(definition), now));
         if (Entries.Count > MaximumEntries)
         {
+            // Sort a snapshot: sorting the dictionary itself copies fewer entries than the
+            // count it read when another thread evicts at the same time, and the empty
+            // pairs left over have no value.
             foreach (var stale in Entries
+                         .ToArray()
                          .OrderBy(pair => pair.Value.LastAccess)
                          .Take(Entries.Count - MaximumEntries))
             {

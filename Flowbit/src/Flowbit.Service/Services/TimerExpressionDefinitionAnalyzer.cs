@@ -339,7 +339,9 @@ internal static class TimerExpressionPlanCache
                 : new CacheEntry(TimerExpressionDefinitionAnalyzer.Analyze(definition), now));
         if (Entries.Count > MaximumEntries)
         {
+            // Sort a snapshot; see GatewayTopologyCache, which evicts the same way.
             foreach (var stale in Entries
+                         .ToArray()
                          .OrderBy(pair => pair.Value.LastAccess)
                          .Take(Entries.Count - MaximumEntries))
             {
