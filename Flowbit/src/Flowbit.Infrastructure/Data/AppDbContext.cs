@@ -123,6 +123,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
 
     public DbSet<RetentionPolicyEntity> RetentionPolicies => Set<RetentionPolicyEntity>();
     public DbSet<RetentionCoordinatorEntity> RetentionCoordinators => Set<RetentionCoordinatorEntity>();
+    public DbSet<RetentionRevisitEntity> RetentionRevisits => Set<RetentionRevisitEntity>();
 
     public DbSet<UserDelegationEntity> UserDelegations => Set<UserDelegationEntity>();
 
@@ -252,7 +253,14 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             entity.Property(e => e.Id).ValueGeneratedNever();
             entity.Property(e => e.CurrentRunJson).HasColumnType("jsonb");
             entity.Property(e => e.LastRunJson).HasColumnType("jsonb");
+            entity.Property(e => e.ScanPositionsJson).HasColumnType("jsonb");
             entity.Property(e => e.LeaseOwner).HasMaxLength(300);
+        });
+        modelBuilder.Entity<RetentionRevisitEntity>(entity =>
+        {
+            entity.ToTable("retention_revisits");
+            entity.HasKey(e => new { e.TableName, e.InstanceId });
+            entity.Property(e => e.TableName).HasMaxLength(63);
         });
 
         modelBuilder.Entity<WorkflowDefinitionEntity>(entity =>
@@ -835,6 +843,11 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         modelBuilder.Entity<UserTaskEntity>(entity =>
         {
             entity.ToTable("user_tasks");
+            // Autovacuum after dead rows reach 1% of the table, not 20% (PERF-01): the GIN index
+            // IX_user_tasks_open_pool_roles keeps an entry for every task that left a pool until a
+            // vacuum removes it, and every pool inbox reads those entries. LowerUserTaskVacuumThreshold
+            // sets it only where the deployment has not set its own value.
+            entity.HasStorageParameter("autovacuum_vacuum_scale_factor", 0.01);
             entity.HasKey(e => e.Id);
             entity.Property(e => e.NodeName).HasMaxLength(300).IsRequired();
             entity.Property(e => e.NodeExternalId).HasMaxLength(300);

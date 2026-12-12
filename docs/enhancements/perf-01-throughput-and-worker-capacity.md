@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | In progress since 2026-12-07: phases 1 and 2 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07) and [phase 2 results](#phase-2-results-2026-12-09). Phase 3 has a [plan](#phase-3-retention-that-keeps-up-effort-m-one-migration), written on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11); it is not agreed yet, and three decisions are the user's. Phases 4 to 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
+| Status | In progress since 2026-12-07: phases 1, 2, and 3 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07), [phase 2 results](#phase-2-results-2026-12-09), and [phase 3 results](#phase-3-results-2026-12-12). Phase 3's measurements found that inboxes slow down between vacuums of `user_tasks`; a migration now has autovacuum vacuum the table sooner, see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). Phases 4 to 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
 | Category | Performance and capacity |
 | Effort | L for all six phases; the first release is S, then M to L, then M |
 | Priority | Not ranked |
@@ -22,7 +22,7 @@ Keep a deployment fast as its data grows, then raise how much work it carries, i
 5. Run fewer database statements for each transition.
 6. Store less for each completed instance.
 
-The first release is phases 1 to 3. Phases 1 and 2 are implemented, and phase 3 is planned and waits for agreement, as [status by part](#status-by-part) says. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
+The first release is phases 1 to 3, and all three are implemented, as [status by part](#status-by-part) says. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
 
 ## Why it adds value
 
@@ -80,17 +80,17 @@ Reads at scale (phase 2), revised on 2026-12-09 with the [phase 2 evidence](#pha
 
 Retention (phase 3), revised on 2026-12-11 with the [phase 3 evidence](#phase-3-evidence-2026-12-11):
 
-- [ ] On the combined database with a 240-day policy for workflow history, variable history, node activity, and administrative audits, retention removes the history of at least 100,000 finished instances for each of those categories in 24 hours, with the Worker at its default settings. Revised: the history database is now the combined one, and the rate counts while all four categories have a backlog. At the measured 20 a run, the hourly runs remove about 480; with this policy on this database they remove none, because the scan's first statement passes its 5-second limit.
-- [ ] While retention runs at that rate, 8 users lose at most 10% of their purchase-request rate. The runs last long enough to include an autovacuum of `node_executions`.
-- [ ] Once the backlog is cleared, a scheduled run that finds nothing new to remove uses under 2 seconds of database time on that database. Added: today every scan starts again at the lowest id and visits every instance that still has rows.
-- [ ] The retention preview answers within 5 seconds on that database for every category, at 240 days, 1 day, and a period older than all its data, with a lower bound if it cannot count everything in time. It returned `500`.
-- [ ] Retention keeps every protection it has today: referenced and current records stay, an instance's history and its pruned marker commit together, and locked instances are skipped. A test compares what retention leaves with what the rules allow, over generated data whose instances finish in an order unlike their ids. The plan lists its cases.
-- [ ] A row whose protection ends later is still removed, and so are the rows of an instance that was locked when retention reached it. Added: today the next lap of the scan finds them, and the new scan has no laps.
-- [ ] The Retention page and the [getting-started guide](../getting-started.md) say that history is kept forever until a policy is set.
+- [x] On the combined database with a 240-day policy for workflow history, variable history, node activity, and administrative audits, retention removes the history of at least 100,000 finished instances for each of those categories in 24 hours, with the Worker at its default settings. Revised: the history database is now the combined one, and the rate counts while all four categories have a backlog. At the measured 20 a run, the hourly runs remove about 480; with this policy on this database they remove none, because the scan's first statement passes its 5-second limit. Met on 2026-12-11: in 4 hours 33,680, 78,911, and 44,503 instances, about 202,000, 473,000, and 267,000 a day, and all 201,464 for administrative audits in the first run; today's build removed none in an hour.
+- [x] While retention runs at that rate, 8 users lose at most 10% of their purchase-request rate. The runs last long enough to include an autovacuum of `node_executions`. Met: against the mean of the runs without retention on either side, −0.4%, +2.3%, and −2.8% with an autovacuum of `node_executions` during the run. That autovacuum needed a lower threshold for the table, because at the default it starts after about a day of retention.
+- [x] Once the backlog is cleared, a scheduled run that finds nothing new to remove uses under 2 seconds of database time on that database. Added: today every scan starts again at the lowest id and visits every instance that still has rows. Met on 2026-12-12: 9 batches and 42 ms of retention's work; every statement PostgreSQL ran during the run, the Worker's polling included, took 30 ms.
+- [x] The retention preview answers within 5 seconds on that database for every category, at 240 days, 1 day, and a period older than all its data, with a lower bound if it cannot count everything in time. It returned `500`. Met: 0.01–0.76 s before the backlog was cleared and 0.01–0.09 s after it; administrative audits took 2.96 s for "at least 0" before the empty-table check and 0.013 s, exactly, with it.
+- [x] Retention keeps every protection it has today: referenced and current records stay, an instance's history and its pruned marker commit together, and locked instances are skipped. A test compares what retention leaves with what the rules allow, over generated data whose instances finish in an order unlike their ids. The plan lists its cases. Met: `RetentionRulesComparisonTests` agrees with batch sizes 1, 7, and 250 and checks that its data reaches each case; the two rollback tests now cover batches of several instances.
+- [x] A row whose protection ends later is still removed, and so are the rows of an instance that was locked when retention reached it. Added: today the next lap of the scan finds them, and the new scan has no laps. Met: `RetentionScanTests` removes a node visit and an audit row released by variable history, a node visit released by shared-variable history, and the rows of an instance that was locked, through the revisit queue.
+- [x] The Retention page and the [getting-started guide](../getting-started.md) say that history is kept forever until a policy is set. Met: the page's notice appears in a real browser while all five history categories keep forever and not otherwise, and [getting started](../getting-started.md#when-to-run-the-worker) says it where it explains the Worker. The Worker logs it once at startup.
 
 All phases:
 
-- [ ] [Capacity planning](../deployment.md#capacity-planning) records the new figures, and the deployment guide describes each new setting and how to size it.
+- [x] [Capacity planning](../deployment.md#capacity-planning) records the new figures, and the deployment guide describes each new setting and how to size it. Met for the first release: [reads at scale](../deployment.md#reads-at-scale) and [retention at scale](../deployment.md#retention-at-scale) record phases 2 and 3, and the guide sizes the pool, the search limit, and retention's pace ([how retention keeps up](../deployment.md#how-retention-keeps-up)); phase 3 adds no setting.
 
 ## Later releases
 
@@ -408,6 +408,109 @@ What guards running work directly stays in the new design: before every batch th
 - **The default pace is enough.** 100,000 requests hold 5.2 million rows in the four tables, which is 20,800 batches of 250: about 6 hours at one batch a second. The backlog of 201,464 requests is about 12 hours.
 - **A preview in finish order answers fast.** Counting the instances older than the cutoff took 157 ms for 201,464. The first 10,001 rows of the oldest instances, with their protection, took 11 ms for history, 57 ms for node visits, and 201 ms for variables.
 
+### Phase 3 results (2026-12-12)
+
+Measured on 2026-12-11 and 12 on the kept combined database of the [phase 3 evidence](#phase-3-evidence-2026-12-11), as the user decided, at commit `4ee3f82` before and with phase 3's changes on top of it after. PostgreSQL 17 ran in Docker Desktop at its default configuration with `--shm-size=1g`. The API and Worker were Release builds published to one folder on D:, the API with `Maximum Pool Size=60`, the Worker at its default settings except where a line says otherwise. Each purchase rate is a run at 8 users after a warm-up.
+
+**What changed.** As the [plan](#phase-3-retention-that-keeps-up-effort-m-one-migration) describes, with one addition: the preview answers at once for a table that has no rows. Walking a million finished instances to find no audit row took 2.96 seconds and answered only "at least 0". A review on 2026-12-12 found that the preview did not keep the counts so far as the plan says: when its time ran out in the middle of a table, that table showed 0, so a sparse table could answer "at least 0" after counting rows. Each table's counts now grow as its rows are read and are kept when the preview stops, and the preview's 3 seconds are measured with the repository's `TimeProvider`, so a test can run them out.
+
+- **The scan.** The six tables of the four instance history categories are read in finish order from a saved position (`RetentionRepository.InstanceScan.cs`), several instances in a batch, with the revisit queue for locked instances and released rows.
+- **The budget.** A category's turn ends after 30 seconds of database work, and a run that ends with a category at its turn makes the next run due at once. The Worker pauses the longer of `RetentionBatchDelayMilliseconds` and three times the batch's work.
+- **The preview** reads in finish order from the positions, and jobs and incidents in age order, within 3 seconds, and reports a lower bound instead of `500`.
+- **What an administrator sees.** `processedThrough` on each instance history policy, **History removed for instances finished before** on the Retention page, the notice and the startup message while history is kept forever, and "Continues in the next run".
+- **Migration.** `AddRetentionScanPositions`: `retention_coordinator."ScanPositionsJson"` and `retention_revisits`. It took under a second on this database.
+
+**Retention alone,** with the 240-day policy for the four categories, for 4 hours at the Worker's defaults. The positions count the instances each table has dealt with; a category has dealt with an instance once all its tables have.
+
+| Category | Before, one hour | After, 4 hours | After, per day |
+| --- | --- | ---: | ---: |
+| Workflow history | Nothing; the first statement passed its 5-second limit and the category failed | 33,680 | about 202,000 |
+| Variable history | Nothing; 20 batches read 240 protected rows | 78,911 | about 473,000 |
+| Node activity | Nothing; 20 batches read 100 protected rows | 44,503 | about 267,000 |
+| Administrative audits | Nothing | 201,464, all, in the first run | |
+
+- **A turn.** 30 seconds of database work took 1,214 to 1,496 batches, 20–25 ms each, and 21–25 minutes with the 1-second pause. Workflow history removed 318,000–319,250 rows a turn, all its rows being removable: about 26 rows for each request, so about 12,000 requests a turn. Variable history read 374,000 rows a turn and removed 12,064 of them; the others are the source rows of current values.
+- **A cycle.** The first run gave each category its turn in 2 hours, completed jobs included, which removed more than 282,000 jobs in its first turn. Once completed jobs had no backlog, a run took about 80 minutes. Every run ended with a category at its turn, so the next began at once.
+- **Calm.** Neither the busy check nor a failure paused a batch in 4 hours alone or in 4½ hours beside the purchase load: the Worker logged no pause and no warning.
+
+**Retention beside the purchase load.** Three pairs of 30-minute runs, the policy set before each run with retention and taken away before each run without; then, after `user_tasks` was vacuumed by hand (see the findings), a run without, a run with retention during an autovacuum of `node_executions`, and a run without.
+
+| Run | Retention | Purchase requests per second | **Approve**, p50 | Inbox page, p50 | Instances that retention first pruned |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Working | 4.90 | 283 ms | 33 ms | 8,526 |
+| 2 | Off | 4.85 | 277 ms | 47 ms | |
+| 3 | Working | 4.65 | 277 ms | 62 ms | 6,887 |
+| 4 | Off | 4.49 | 271 ms | 80 ms | |
+| 5 | Working | 4.30 | 274 ms | 89 ms | 7,895 |
+| 6 | Off | 3.92 | 276 ms | 121 ms | |
+| 7 | Off, after the vacuum of `user_tasks` | 4.84 | 276 ms | 33 ms | |
+| 8 | Working, with the autovacuum of `node_executions` | 4.54 | 288 ms | 52 ms | 8,695 |
+| 9 | Off | 4.50 | 276 ms | 70 ms | |
+
+- **What retention costs the load.** Each run with retention against the mean of the runs on either side: −0.4% (run 3), +2.3% (run 5), and −2.8% during the autovacuum (run 8). Run 1 has a later neighbor only and ran 1.0% faster. No session waited on a lock for more than a moment in any run (at most one, averaging 0.0), and there was no deadlock or rollback.
+- **The autovacuum.** For run 8 the table's `autovacuum_vacuum_scale_factor` was lowered to 0.01, because at the default 0.2 it starts after about 2.8 million dead rows, a day of retention at this rate. It began 30 seconds into the run and took 8 minutes 40 seconds: 1,684,157 dead rows, 527,590 heap blocks (4.1 GB), and one pass over the 22 indexes, which took 6 minutes of it. The setting was reset afterwards.
+- **The rate falls run by run, with retention and without,** because of `user_tasks`, not retention: see the findings.
+
+**Previews.** Every category at 240 days, 1 day, and 36,500 days, through the API:
+
+| Category | Before, 240 days | After, 240 days | After, 1 day | After, 36,500 days |
+| --- | --- | --- | --- | --- |
+| Workflow history | `500` after 5.0 s | 0.76 s, at least 10,000 eligible in each table | 0.11 s, lower bound | 0.02 s, none |
+| Variable history | `500` after 5.0 s | 0.07 s, at least 324 eligible and 9,676 protected | 0.04 s, lower bound | 0.01 s, none |
+| Node activity | `500` after 5.0 s | 0.06 s, at least 6,323 eligible and 3,677 protected | 0.05 s, lower bound | 0.01 s, none |
+| Administrative audits | 0.02 s, none | 2.96 s, lower bound of 0; 0.013 s and exact with the empty-table check | 2.96 s, lower bound of 0 | 0.01 s, none |
+| Completed jobs | 0.58 s, lower bound | 0.06 s, lower bound | 0.03 s, lower bound | 0.02 s, none |
+| The other five | 0.01–0.04 s | 0.01–0.04 s | 0.01–0.04 s | 0.01–0.04 s |
+
+The "after" columns are from before the backlog was cleared, with no saved positions for the instance tables. The administrative audits row with the empty-table check was measured after the backlog, with that category's positions taken away for the measurement and put back.
+
+After the backlog was cleared, every category answered within 0.01–0.09 s at each period. At 240 days every count was an exact zero, since nothing new was old enough; at 1 day workflow history, variable history, node activity, and completed jobs reported a lower bound from the instances after the positions; administrative audits answered exactly. In the Retention page, a preview of each of the ten categories showed the same counts.
+
+**A run with nothing new.** Once the backlog was cleared, a requested run followed the same rules as a scheduled one: 9 batches over the ten categories, of which retention counted 42 ms of database work, and 9.3 seconds with the pauses. Every statement PostgreSQL ran during it, the Worker's polling and busy check included, took 30 ms in all, from `pg_stat_statements` reset just before the run.
+
+**Clearing the backlog faster.** To reach the state after the backlog, the Worker ran with `RetentionBatchDelayMilliseconds` at 100 for its last part. Workflow history then cleared about 115,000 requests an hour, against 8,400 at the default, while the full suite and both browser suites ran beside it; the last of the 201,464 requests was pruned at 00:00 UTC on 2026-12-12.
+
+**The completed-jobs scan at its tail** keeps its id order, because no statement of it took a second. On the open-task database, where all 205,177 jobs are too new for a 30-day policy, the batch statement took 0.4 ms with a custom plan, which uses `IX_workflow_jobs_CompletedAt_Id`, and 118–180 ms with a generic plan, which walks every id. On this database its 3,478 calls during the measurements took 1.3 ms on average and 422 ms at most.
+
+**Findings.**
+
+- **Retention now keeps up with this workflow.** At the defaults it removes the history of about 200,000 purchase requests a day for each category, more than the 60,000 a day that one Worker and one API completed in the [recorded runs](../deployment.md#capacity-planning). The slowest category is workflow history, whose rows all go; variable history reads twice as many instances a turn, because most of its rows stay and need no delete.
+- **The pause rule leaves the database alone.** A batch's work was 20–25 ms, so the 1-second delay set the pace and three times the work never did. A deployment that needs retention faster can lower `RetentionBatchDelayMilliseconds`; at 100 ms it ran about 14 times as fast here.
+- **Inboxes slow down as open-pool entries die, until `user_tasks` is vacuumed.** Phase 2's `IX_user_tasks_open_pool_roles` holds an entry for every task that entered a role pool, and an entry stays after the task leaves the pool until a vacuum removes it. After about 50,000 purchase requests in 3 hours, the Finance pool held no task but its index returned 104,054 entries, and counting it read 12,525 table blocks in 45 ms; after `VACUUM user_tasks`, which took 26 seconds, 0.09 ms. Autovacuum starts on `user_tasks` only after about a million dead rows, 20% of its 5 million. The inbox page went from 33 to 121 ms at the median and the purchase rate from 4.90 to 3.92 over those runs, and both returned at once after the vacuum. Phase 2's measurements were too short to see it. It is not part of phase 3; a migration after it has autovacuum vacuum the table sooner, see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12).
+- **Autovacuum of `node_executions` is affordable.** Its first run after a day of retention takes about 9 minutes and cost the purchase load about 3%.
+- **The first cycle is long when every category has a backlog.** Each category waits for the others' turns: 2 hours here. That is a quarter of each category's time, which is still enough.
+
+**Tests.** New: `RetentionRulesComparisonTests` (what retention leaves against a fixpoint of the rules, with batch sizes 1, 7, and 250, over generated instances that finish in reverse, shuffled, and equal order), `RetentionScanTests` (positions, changed periods, the revisit queue, turns, the preview's lower bounds and age order), and `RetentionScanMigrationTests`. The existing repository, concurrency, Worker, API, and page tests were rewritten for positions, turns, and the pause rule where they named the old budget. The 96 retention tests pass. The full suite passed 6,724 of 6,725 tests; the failure was `DatabaseSchemaTests`, which counts the mapped tables and now expects `retention_revisits`, and its class then passed (11 tests). The browser smoke suite passed all 157 scenarios and the acceptance suite all 193, both while retention cleared the backlog on the load database beside them. In a real browser, at 1440×900, the pane's 1024×768, and 375×812, the Retention page showed the position line on the four instance history policies, "Continues in the next run" with its message, a preview of each of the ten categories, and the notice while all five history categories kept forever and not while a period was set; nothing overflowed the width at 375, and the console had no error or warning.
+
+The review added two tests to `RetentionScanTests`. `PreviewKeepsTheCountsOfTheTableItWasReadingWhenItsTimeRunsOut` runs the preview with a clock that moves 800 ms at each reading, so it stops after counting the first 500 of 600 instances, and expects those 500 rows. `PreviewSamplesResolvedIncidentsOldestFirstThroughTheirAgeIndex` covers the incidents half of the plan's age-order case: no resolved incident is protected, so the counts cannot show the order, and the test explains the sample's statement instead, which must read `IX_workflow_incidents_ResolvedAt_Id` with no sort. Each test failed with its fix reverted. The 98 retention tests pass. The comparison test does not generate call snapshots or automatic-body payloads as the plan lists; `RetentionRepositoryTests` covers both through the same batch code.
+
+### Vacuuming `user_tasks` (2026-12-12)
+
+Measured on 2026-12-12 on the same database, machine, and PostgreSQL configuration as the [phase 3 results](#phase-3-results-2026-12-12), with phase 3's changes and this migration, after the user asked for the proposed answer to the [open question](#open-questions).
+
+**What changed.** The migration `LowerUserTaskVacuumThreshold` sets `autovacuum_vacuum_scale_factor` to 0.01 on `user_tasks`, so autovacuum vacuums the table once its dead rows reach 50 plus 1% of its rows instead of 20%. The model declares it with `HasStorageParameter`. The migration sets nothing when the table already has a scale factor of its own, and its Down resets only the value it set. It changes no column, and its `SHARE UPDATE EXCLUSIVE` lock blocks no transition.
+
+**The upgrade.** When the migration ran at 07:09 UTC, the table held 5.09 million tasks and 189,917 dead rows from the 1½ hours of purchase runs since it was last vacuumed. Counting the empty Finance pool read 49,978 index entries and 9,729 table blocks in 348 ms (with a cold cache). Autovacuum began on the table about a minute after the migration and took 42.5 seconds; it read about 4 GB, most of it the 3.5 GB of the table's 20 indexes. The same count then read no entry, in 0.09 ms.
+
+**Six 30-minute purchase runs** at 8 users after a 60-second warm-up, without history retention, as phase 3's runs without retention were.
+
+| Run | Purchase requests per second | **Approve**, p50 | Inbox page, p50 | Inbox page, p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 4.94 | 284 ms | 28.9 ms | 51 ms |
+| 2 | 4.96 | 284 ms | 28.2 ms | 50 ms |
+| 3 | 4.97 | 284 ms | 27.9 ms | 49 ms |
+| 4 | 4.76 | 292 ms | 29.5 ms | 53 ms |
+| 5 | 4.85 | 286 ms | 27.3 ms | 50 ms |
+| 6 | 4.96 | 283 ms | 26.9 ms | 48 ms |
+
+- **No drift.** Over 3 hours the rate stayed between 4.76 and 4.97 per second and the inbox page at 27–29.5 ms at the median, with no trend. Without the setting, phase 3's runs 1 to 6 went from 4.90 to 3.92 per second and from 33 to 121 ms in the same 3 hours, and its runs 7 to 9, after a vacuum by hand, from 4.84 to 4.50 and from 33 to 70 ms in 1½ hours.
+- **Autovacuum every 25 minutes.** Dead rows grew by about 2,300 a minute. Autovacuum ran seven times during the runs, each time at 51,000–56,000 dead rows, for 29–62 seconds, reading about 3.7 GB, mostly indexes, because PostgreSQL's cache here is 128 MB.
+- **Between vacuums,** counted every 5 minutes, the empty Finance pool held 414–14,706 dead entries (median 6,907), and counting them took 1.4–44 ms (median 18 ms), against 104,054 entries after phase 3's 3 hours.
+- **What a vacuum costs.** Each one lowered the rate in about one 15-second interval of its run, to 4.6–4.8 per second from about 5.0. Run 4 was slower for 9 minutes, at 3.9–4.7 per second: the slowdown began 40 seconds before that run's autovacuum, which took 62 seconds, and lasted 7 minutes after it. PostgreSQL's log showed only its 5-minute checkpoints, as in the other runs, and the cause was not found. No session waited on a lock for more than a moment, and there was no deadlock or rollback.
+- **Larger tables.** The scale factor grows with the table: on 50 million tasks, 1% waits for 500,000 dead rows. Such a deployment can lower the scale factor, or set it to 0 with a fixed `autovacuum_vacuum_threshold`; the [deployment guide](../deployment.md#reads-at-scale) says so, and the migration keeps a value it finds.
+
+**Tests.** New: `UserTaskVacuumMigrationTests`, on a database of its own. A fresh database gets the scale factor. A value of the deployment's own stays through Up and Down, together with another option beside it. Without one, Up adds the scale factor beside the other option and Down takes away only the scale factor. The schema and phase 3 migration tests pass beside it (13 tests), and the full suite passed all 6,726 tests. No page changed, so the browser suites were not run.
+
 ### History slows every transition
 
 From [months of history](../deployment.md#months-of-history):
@@ -561,11 +664,15 @@ Phase 3. Both design questions were answered on 2026-12-11; the [phase 3 evidenc
 - **Retention's budget.** Why one instance in a batch and 20 batches in a run? Which of these protect running work, and which can grow with the backlog? *Answered: the instance's lock protects running work and stays. One instance in a batch is how the position is stored, 20 batches is a fixed cap on retention's writes, and the hourly run is a schedule; all three can grow. The busy check, the short transaction, its limits, and the pause between batches protect running work and stay.*
 - **Retention on real data.** Old instances had the highest ids in the copied database. Did that slow each batch, and what does a run remove when old instances have the lowest ids? *Answered without the option in `copy-history.sql`. The order slows the first statement of each scan, not each batch: 6.4 seconds here, over the limit, against 1.8 ms among the old instances. With the lowest ids oldest, a first scan removes 20 instances a run from the start, and each later scan visits again every instance that still has rows. The plan's scan reads instances by finish time, so it depends on neither.*
 
-Three decisions are the user's before phase 3 starts. Each has a proposal:
+Three decisions were the user's before phase 3 started. All three were decided on 2026-12-11, each as proposed:
 
-- **Where the rate is measured.** Retention with a 240-day policy removes the history of the 201,464 oldest requests. On the kept combined database, phase 2's node-execution probes of windows before 2026-04-15 then find fewer visits, so later phases could not repeat them. A copy of the database needs another 49 GB. *Proposed: a copy if the disk has room, the kept database otherwise.*
-- **`UpdatedAt` of a pruned instance.** Retention sets it today, so the default instance list leads with instances that retention has just pruned: for about 12 hours while the test backlog clears, and for a few thousand instances a day after that. Keep it, or stop moving it? Stopping changes a tested contract: reactivation and the instance diagram read `UpdatedAt` as the instance's revision. *Proposed: keep it in this phase, say so in the [Flowbit.Ui guide](../ui-guide.md), and decide separately if it bothers users.*
-- **A position in the status.** The plan adds one field to the retention status and one line to the Retention page: the finish time up to which a category has removed history. Nothing in the criteria asks for it; without it nobody can see whether retention keeps up. *Proposed: add it.*
+- **Where the rate is measured.** Retention with a 240-day policy removes the history of the 201,464 oldest requests. On the kept combined database, phase 2's node-execution probes of windows before 2026-04-15 then find fewer visits, so later phases could not repeat them. A copy of the database needs another 49 GB. *Proposed: a copy if the disk has room, the kept database otherwise. Decided: the kept database; the Docker disk had 17 GB free.*
+- **`UpdatedAt` of a pruned instance.** Retention sets it today, so the default instance list leads with instances that retention has just pruned: for about 12 hours while the test backlog clears, and for a few thousand instances a day after that. Keep it, or stop moving it? Stopping changes a tested contract: reactivation and the instance diagram read `UpdatedAt` as the instance's revision. *Proposed: keep it in this phase, say so in the [Flowbit.Ui guide](../ui-guide.md), and decide separately if it bothers users. Decided: keep it.*
+- **A position in the status.** The plan adds one field to the retention status and one line to the Retention page: the finish time up to which a category has removed history. Nothing in the criteria asks for it; without it nobody can see whether retention keeps up. *Proposed: add it. Decided: add it.*
+
+Found by phase 3's measurements, on 2026-12-12, and needing a decision:
+
+- **Vacuuming `user_tasks`.** Phase 2's open-pool indexes keep an entry for every task that left a pool until a vacuum removes it, and autovacuum starts on a table of 5 million tasks only after a million dead rows. Between vacuums every pool inbox reads the dead entries: after 50,000 purchase requests, 45 ms for an empty pool instead of 0.09 ms, and the purchase rate fell from 4.90 to 3.92 per second. Three ways out: a migration that sets a lower `autovacuum_vacuum_scale_factor` (or a fixed `autovacuum_vacuum_threshold`) on `user_tasks`, only a deployment-guide recommendation, or an inbox statement that reads the pool through an index whose entries leave with the task. *Proposed: the migration, with a scale factor of 0.01, measured with the same 3 hours of purchase runs; it is a small item of its own, outside phase 3. Decided: the user asked for it on 2026-12-12, and the proposed migration was taken; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12).*
 
 Later phases:
 
@@ -592,13 +699,14 @@ Each phase ends with its figures recorded on this page and in [Capacity planning
 
 ### Status by part
 
-Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then implemented, and on 2026-12-11 when phase 3 was planned. Phases 1 and 2 are implemented, and phase 3 has its plan. The steps under phases 4 to 6 are an outline, and each of those phases needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
+Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then implemented, and on 2026-12-11 and 12 when phase 3 was planned, implemented, and measured. Phases 1 to 3 are implemented. The steps under phases 4 to 6 are an outline, and each of those phases needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
 
 | Part | Status | Before work starts |
 | --- | --- | --- |
 | Phase 1: quick fixes | Implemented | Implemented and measured on 2026-12-07 and 08; see its [results](#phase-1-results-2026-12-07). Two of its criteria are not met and pass to phase 2: inboxes on 250,000 open tasks take up to 1.35 s, not 1.2 s, and with prepared statements the inbox keeps generic plans, by the user's decision. |
 | Phase 2: reads at scale | Implemented | Planned and implemented on 2026-12-09, and measured the same day; see its [results](#phase-2-results-2026-12-09). The user chose to move the test databases' timer jobs one year later. Three changes went beyond the plan, each because a measurement asked for it: task distribution's statements, the multi-instance condition of task management, and the Worker's lease statement for queued jobs. |
-| Phase 3: retention | Planned, not agreed | Planned on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11), which answers both design questions. Before work starts: the user's agreement to the [plan](#phase-3-retention-that-keeps-up-effort-m-one-migration), and the three decisions under [open questions](#open-questions). |
+| Phase 3: retention | Implemented | Planned on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11), agreed by the user with all three decisions as proposed, implemented the same day, and measured on 2026-12-11 and 12; see its [results](#phase-3-results-2026-12-12). One addition went beyond the plan because a measurement asked for it: the preview answers at once for an empty table. |
+| Vacuuming `user_tasks` | Implemented | Found by phase 3's measurements, decided by the user on 2026-12-12 as proposed in [open questions](#open-questions), implemented and measured the same day; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). |
 | Phases 4 to 6 | Not planned | Each is planned on its own after the first release, starting from its own measuring step. |
 | Webhook capture lookup | Needs a decision | The choice of fix and of when it ships. Its steps are otherwise complete. |
 
@@ -616,7 +724,7 @@ No phase is meant to change what a workflow does, what an API returns, or what a
 | 6. Smaller rows | Medium | Moving the snapshots out of `node_executions` needs a migration and changes what the node-activity pages read. | A migration with a backfill, the node-execution API tests, and a browser check of the Activity pages. |
 | Capture lookup | Medium | The function runs inside the commit of every captured transition. A mistake could record an event for the wrong subscriptions, miss one, or fail the commit. | The capture tests, a test that compares the old and the new function over generated subscriptions, and the whole-suite producer sweep. |
 
-What is verified so far: phases 1 and 2 are implemented and measured; see [phase 1 results](#phase-1-results-2026-12-07) and [phase 2 results](#phase-2-results-2026-12-09). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. Phase 2's inbox, task-management, and task-distribution statements return what the replaced ones returned over generated data, and its node-execution page what the index walk returned, in tests that compare them. Two phase 2 risks showed in measurement and were handled: the new job index made the Worker's unchanged lease statement read every queued entry, so that statement now reads the clock once, and a business-key inbox read the business key once per candidate selection, so it now reads it once. A third stays: a search that passes the limit only because the cache is cold is refused where it used to finish slowly. Phase 3's statements ran only as prototypes in transactions that were rolled back, and no change of a later phase has been tried.
+What is verified so far: phases 1 and 2 are implemented and measured; see [phase 1 results](#phase-1-results-2026-12-07) and [phase 2 results](#phase-2-results-2026-12-09). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. Phase 2's inbox, task-management, and task-distribution statements return what the replaced ones returned over generated data, and its node-execution page what the index walk returned, in tests that compare them. Two phase 2 risks showed in measurement and were handled: the new job index made the Worker's unchanged lease statement read every queued entry, so that statement now reads the clock once, and a business-key inbox read the business key once per candidate selection, so it now reads it once. A third stays: a search that passes the limit only because the cache is cold is refused where it used to finish slowly. Phase 3 is implemented and measured; see [phase 3 results](#phase-3-results-2026-12-12). What it leaves matches a fixpoint of the rules over generated data with batch sizes 1, 7, and 250, and beside the purchase load it cost at most 2.8%, also during an autovacuum of `node_executions`. Its measurements showed a phase 2 risk that phase 2's short runs could not: inboxes slow down between vacuums of `user_tasks`. A migration now has autovacuum vacuum that table once 1% of it is dead, and in 3 hours of purchase runs the inbox no longer slowed; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). No change of a later phase has been tried.
 
 ### Phase 1: quick fixes (effort S, one migration)
 
@@ -770,7 +878,7 @@ Steps 4 to 8 do not depend on each other and can land one at a time, each with i
 
 ### Phase 3: retention that keeps up (effort M, one migration)
 
-Planned on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11), which replaces the outline's first step. Not agreed yet: [status by part](#status-by-part) says what comes first. No step may remove a row that today's rules protect, or separate an instance's deletion from its pruned marker.
+Planned on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11), which replaces the outline's first step. Agreed and implemented on 2026-12-11; the [phase 3 results](#phase-3-results-2026-12-12) record the measurements. No step may remove a row that today's rules protect, or separate an instance's deletion from its pruned marker.
 
 #### Scope and decisions
 
@@ -779,7 +887,7 @@ Planned on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11),
   - The run budget of every category, and the pause between batches.
   - The preview.
   - What the retention status, the Retention page, the getting-started guide, and the Worker's log tell an administrator.
-- **Proposed, for the user to decide.** Where the rate is measured, whether a pruned instance's `UpdatedAt` still moves, and the position in the status: see [open questions](#open-questions). The plan below assumes each proposal.
+- **Decided by the user** on 2026-12-11, each as proposed: the rate is measured on the kept combined database, a pruned instance's `UpdatedAt` still moves, and the status carries the position; see [open questions](#open-questions).
 - **Not in scope.**
   - No protection, age rule, category, or policy contract changes. `HistoryPrunedAt`, `NodeActivityPrunedAt`, and the block on reactivation work as today.
   - The scans of `sharedVariableHistory`, `completedJobs`, `resolvedIncidents`, the two webhook categories, and `signalBroadcasts` keep their statements and gain only the new budget. Two exceptions: the shared-revision delete also reports the node visits its rows referred to, for design part 3, and the completed-jobs scan changes to completion-time order if step 9 measures a statement of it over one second.

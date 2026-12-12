@@ -1,4 +1,5 @@
 using Flowbit.Service.Abstractions;
+using Flowbit.Shared.Dtos;
 
 namespace Flowbit.Worker;
 
@@ -14,6 +15,13 @@ public sealed class RetentionCleanupService(
     ILogger<RetentionCleanupService> logger,
     DatabaseSchemaGate? schemaGate = null) : BackgroundService
 {
+    /// <summary>
+    /// After a batch the Worker waits at least this many times as long as the batch took, so
+    /// retention uses at most a quarter of one database session and slows down when the database
+    /// does, which covers API load that the busy check does not see.
+    /// </summary>
+    internal const int PauseFactor = 3;
+
     private readonly string workerId =
         $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
 
@@ -51,6 +59,14 @@ public sealed class RetentionCleanupService(
                             options.CompletedJobRetentionDays,
                             options.ResolvedIncidentRetentionDays,
                             stoppingToken);
+                        var status = await repository.GetAsync(stoppingToken);
+                        if (RetentionCategories.KeepsAllHistoryForever(status.Policies))
+                        {
+                            logger.LogInformation(
+                                "Workflow history is kept forever: no retention period is set for workflow events, "
+                                + "variable history, node activity, administrative audits, or shared-variable history, "
+                                + "so the database grows with every finished instance. Set a period on the Retention page.");
+                        }
                         initialized = true;
                     }
 
@@ -71,7 +87,7 @@ public sealed class RetentionCleanupService(
 
                     if (result.HasActiveRun && !result.IsPaused)
                     {
-                        delay = TimeSpan.FromMilliseconds(options.RetentionBatchDelayMilliseconds);
+                        delay = BatchPause(options.RetentionBatchDelayMilliseconds, result.WorkMilliseconds);
                     }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -92,4 +108,8 @@ public sealed class RetentionCleanupService(
             // Normal host shutdown; unfinished database work remains resumable.
         }
     }
+
+    /// <summary>The longer of the configured delay and <see cref="PauseFactor"/> times the batch's work.</summary>
+    internal static TimeSpan BatchPause(int delayMilliseconds, long workMilliseconds) =>
+        TimeSpan.FromMilliseconds(Math.Max(delayMilliseconds, Math.Min(PauseFactor * workMilliseconds, 300_000)));
 }

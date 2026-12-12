@@ -337,6 +337,13 @@ what they return rather than all open work or all history:
   `task_candidates`, or the inbox will not show it. `InboxStatementComparisonTests`
   compares the statement with the two it replaced (`ReferenceTaskStatements`) over
   generated data.
+- **Vacuuming the pool index.** A GIN index scan cannot mark an entry dead, as a B-tree
+  scan does, so `IX_user_tasks_open_pool_roles` keeps the entry of every task that left
+  its pool until a vacuum of `user_tasks` removes it, and every pool inbox reads those
+  entries. The model sets the table's `autovacuum_vacuum_scale_factor` to 0.01
+  (`HasStorageParameter`; migration `LowerUserTaskVacuumThreshold`, which keeps a value the
+  deployment set itself), because PostgreSQL's 20% let an empty pool's inbox reach 45 ms
+  on 5 million tasks. A GIN index on another table that changes often needs the same check.
 - **Task management** decides the manager-role check once for each definition version
   (`manageable_definitions`) instead of once for each task. It and task distribution test a
   multi-instance item with `ut."MultiInstanceExecutionId" IS NULL OR mie."Status" = ...`,
@@ -1873,7 +1880,9 @@ Open **Manage → Retention policies** (`/retention`) to configure deployment-wi
 retention. The API uses the dynamic `Settings.RequiredRole` permission (default
 `admin`). Each category accepts **Keep forever** or a positive whole number of
 days. Previewing a draft policy neither saves it nor deletes data. Previews are
-bounded and identify lower-bound counts when the sample limit is reached.
+bounded, to 10,000 rows a table and 3 seconds, and identify lower-bound counts
+when either limit is reached; they count what the next runs would meet, from
+each instance table's position.
 
 | Category | Retained data and age reference |
 | --- | --- |
@@ -1914,14 +1923,38 @@ Default Worker limits are:
 `RetentionBatchSize` replaces the legacy `CleanupBatchSize` setting.
 
 Cleanup yields to a busy workflow queue, uses short transactions, skips
-contended instances, and resumes persisted progress after interruptions. Each
-category has a per-run budget of 20 batches or 30 seconds of database work,
-with a five-second statement timeout and a 500 ms lock timeout. Budget-limited
-scans retain their cutoff and finite scan boundaries with bookmarks for the next
-run while the policy is unchanged; completed scans wrap around so newly expired
-records are eventually considered. Manual
-runs do not bypass limits. Monitor workflow latency and database I/O when tuning
-these settings: a separate connection pool does not isolate PostgreSQL disk work.
+contended instances, and resumes persisted progress after interruptions. Every
+statement has a five-second timeout and a 500 ms lock timeout.
+
+- **Instance history scans.** The workflow-history, variable-history,
+  node-activity, and administrative-audit tables are read in finish order from a
+  saved position on the coordinator row (`ScanPositionsJson`): the finish time
+  and id of the last finished instance each table has dealt with. A batch reads
+  up to 20 times `RetentionBatchSize` instances after the position and up to
+  `RetentionBatchSize` of their rows, locks the instances that own a row to
+  delete (by id, `SKIP LOCKED`), deletes, sets the markers, and moves the
+  position past every instance whose rows it read to the end. An instance with
+  more rows waits with a row position. Each run takes a fresh cutoff and starts
+  where the last one stopped, so it reads only instances that became old enough
+  since. The two tables of a category take turns, batch by batch.
+- **The revisit queue.** `retention_revisits` holds instances behind a
+  position that still need a visit: one that was locked when its scan reached
+  it, and one whose row another category's deletion released (a variable row
+  that pinned a node visit or an update audit, a shared revision that pinned a
+  node visit). Each run takes a table's queue first.
+- **Other categories.** Shared-variable history, jobs, incidents, webhooks, and
+  signal broadcasts keep their id scans, which retain their cutoff and table
+  frontier across runs while the policy is unchanged.
+- **Turns.** A category's turn in a run ends after 30 seconds of database work.
+  A run that ends with a category at its turn makes the next run due at once;
+  otherwise the next run is due an hour after the last one ended. After each
+  batch the Worker waits `RetentionBatchDelayMilliseconds` or three times the
+  batch's work, whichever is longer.
+
+Manual runs do not bypass limits. Monitor workflow latency and database I/O when
+tuning these settings: a separate connection pool does not isolate PostgreSQL
+disk work. [How retention keeps up](../docs/deployment.md#how-retention-keeps-up)
+gives the measured rate and how to size a period.
 
 Some expired rows remain protected. Cleanup preserves instance/token/task state,
 current-variable source history, lifetime FlowInfo summaries, keyed retry

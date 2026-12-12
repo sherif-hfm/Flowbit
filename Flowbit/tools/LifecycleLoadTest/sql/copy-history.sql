@@ -179,6 +179,8 @@ INSERT INTO lt_columns VALUES
 
 -- Tables that an instance owns and that are not copied. A copied instance must have no rows in
 -- them; the check below stops the script if a completed instance of the family does.
+-- retention_revisits also names instances, but it belongs to retention, not to the instance: it
+-- queues instances that a retention scan must visit again. It is neither copied nor checked here.
 CREATE TEMP TABLE lt_uncopied (table_name text PRIMARY KEY, instance_column text NOT NULL);
 INSERT INTO lt_uncopied VALUES
     ('workflow_incidents', 'InstanceId'),

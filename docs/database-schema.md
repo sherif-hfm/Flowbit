@@ -108,6 +108,7 @@ Table names below omit the `flowbit.` qualifier. The page reflects the current m
 | [`business_calendars`](#business_calendars) | [Business calendars](#business-calendars) | Named working weeks, holidays, and time zones that durations can count in. |
 | [`retention_policies`](#retention_policies) | [Retention](#retention) | Retention period per history/audit category. |
 | [`retention_coordinator`](#retention_coordinator) | [Retention](#retention) | Singleton lease and run state for retention cleanup. |
+| [`retention_revisits`](#retention_revisits) | [Retention](#retention) | Finished instances behind a scan position that retention must visit again. |
 | [`lifecycle_events`](#lifecycle_events) | [Lifecycle webhooks](#lifecycle-webhooks) | Committed lifecycle transitions that matched a target, with their exact signed body bytes. |
 | [`webhook_subscriptions`](#webhook_subscriptions) | [Lifecycle webhooks](#lifecycle-webhooks) | Webhook subscription metadata, state, and management revision. |
 | [`webhook_subscription_revisions`](#webhook_subscription_revisions) | [Lifecycle webhooks](#lifecycle-webhooks) | Immutable destination configurations that captures and deliveries keep. |
@@ -679,6 +680,7 @@ A normal user task creates one work item each time a token rests on it. A multi-
 - **Referenced by:** [`administrative_action_batch_items`](#administrative_action_batch_items).`UserTaskId`, [`node_executions`](#node_executions).`UserTaskId`, [`workflow_jobs`](#workflow_jobs).`UserTaskId`
 - **Unique:** (`MultiInstanceExecutionId`, `ItemIndex`)
 - **Indexes for the inbox (PERF-01):** `IX_user_tasks_open_pool_roles`, a GIN index on `flowbit.lower_text_array("Roles")` where `Status = 'active' AND Assignee IS NULL`, and `IX_user_tasks_open_pool_no_roles` on (`UpdatedAt` DESC, `Id` DESC) where `Status = 'active' AND Assignee IS NULL AND cardinality(Roles) = 0`. The inbox selects the actor's pool tasks through them, and its own and its delegators' tasks through the lowercase assignee and owner indexes. `AddInboxPoolIndexes` builds both concurrently, outside a transaction.
+- **Storage parameter (PERF-01):** `autovacuum_vacuum_scale_factor = 0.01`, so autovacuum vacuums the table once its dead rows reach 50 plus 1% of its rows, instead of PostgreSQL's default 20%. `IX_user_tasks_open_pool_roles` keeps the entry of a task that left its pool until a vacuum removes it, and every pool inbox reads those entries. `LowerUserTaskVacuumThreshold` sets it only when the table has no `autovacuum_vacuum_scale_factor` of its own; see [the upgrade note](deployment.md#upgrade-and-compatibility-rules).
 
 ### `user_task_role_policies`
 
@@ -1992,8 +1994,22 @@ One durable coordinator row holding the cleanup lease and two bounded run docume
 | `LeaseOwner`, `LeaseGeneration`, `LeaseExpiresAt` | Worker lease for cleanup. |
 | `NextScheduledAt`, `WorkerLastSeenAt` | Scheduling and Worker liveness. |
 | `CurrentRunJson`, `LastRunJson` | Progress and bookmarks of the current run, and the last run's result. |
+| `ScanPositionsJson` | Nullable `jsonb`. For each of the six instance history tables, the finish time and id of the last finished instance its scan has dealt with, and, while an instance has more rows than one batch reads, that instance and the last row read. Null means every table starts at the oldest finished instance. Added by `AddRetentionScanPositions`. |
 
 - **Primary key:** `Id`
+- **References:** none
+- **Referenced by:** none
+
+### `retention_revisits`
+
+Finished instances that a scan position has passed and that still need a visit for one table: an instance that was locked when the scan reached it, or one whose row a deletion in another category released. Only retention reads and writes it, in its batch transactions; each run takes a table's entries first. Added by `AddRetentionScanPositions`.
+
+| Column | Meaning |
+| --- | --- |
+| `TableName` | The instance history table, such as `node_executions`; `varchar(63)`. |
+| `InstanceId` | The instance to visit again. Not a foreign key: queuing a locked instance must not wait for that instance's lock. |
+
+- **Primary key:** `TableName`, `InstanceId`
 - **References:** none
 - **Referenced by:** none
 

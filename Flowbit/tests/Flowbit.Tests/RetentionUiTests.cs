@@ -245,6 +245,50 @@ public sealed class RetentionUiTests
         Assert.Contains("Lifecycle events", html);
     }
 
+    [Fact]
+    public async Task Render_ShowsTheKeptForeverNoticeUntilAHistoryPeriodIsSet_AndEachCategorysPosition()
+    {
+        var forever = RetentionCategories.All.Select(category => new RetentionPolicyDto(category, null, 1, Now, null, true)).ToArray();
+        var html = await RenderAsync(new RetentionStatusDto(forever, null, null, Now.AddHours(1), Now));
+        Assert.Contains("History is kept forever.", html);
+        Assert.DoesNotContain("History removed for instances finished before", html);
+
+        // A period on an operational category alone keeps the notice; one on a history category removes it.
+        var jobsOnly = forever.Select(policy => policy.Category == RetentionCategories.CompletedJobs ? policy with { RetentionDays = 30 } : policy).ToArray();
+        Assert.Contains("History is kept forever.", await RenderAsync(new RetentionStatusDto(jobsOnly, null, null, null, Now)));
+        var processedThrough = DateTimeOffset.Parse("2026-01-15T08:30:00Z");
+        var withHistory = forever.Select(policy => policy.Category == RetentionCategories.NodeActivity
+            ? policy with { RetentionDays = 240, ProcessedThrough = processedThrough } : policy).ToArray();
+        var budget = new RetentionRunDto(Guid.NewGuid(), "budgetReached", Now, null, Now, Now, null,
+            [new(RetentionCategories.NodeActivity, Now.AddDays(-240), 1, "budgetReached", 250, 4,
+                "This category used its turn. The next run continues at once.")]);
+        html = await RenderAsync(new RetentionStatusDto(withHistory, null, budget, Now, Now));
+        Assert.DoesNotContain("History is kept forever.", html);
+        Assert.Single(html.Split("History removed for instances finished before", StringSplitOptions.None).Skip(1));
+        Assert.Contains(WebUtility.HtmlEncode(
+            FlowbitUi::Flowbit.Ui.Components.Shared.BrowserTimeZone.Pending.Format(processedThrough)), html);
+        Assert.Contains("Continues in the next run", html);
+        Assert.Contains("The next run continues at once.", html);
+    }
+
+    private static async Task<string> RenderAsync(RetentionStatusDto status)
+    {
+        using var handler = new RecordingHandler(Response(status));
+        var token = new TokenState();
+        token.Set("test-admin-token");
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(Client(handler));
+        services.AddSingleton(token);
+        await using var provider = services.BuildServiceProvider();
+        await using var renderer = new HtmlRenderer(provider, provider.GetRequiredService<ILoggerFactory>());
+        return await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var rendered = await renderer.RenderComponentAsync<RetentionPage>(ParameterView.Empty);
+            return rendered.ToHtmlString();
+        });
+    }
+
     private static RetentionPage Page(HttpMessageHandler handler)
     {
         var page = new RetentionPage();

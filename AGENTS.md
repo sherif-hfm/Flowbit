@@ -594,8 +594,12 @@ Storage follows the hybrid design:
   narrow each of them. A new way to own a task must add a selection there;
   `InboxStatementComparisonTests` compares the statement with the replaced ones
   (`ReferenceTaskStatements`), and the reference is retired with the next change of an
-  inbox rule. Task management decides its manager-role check once per definition
-  version. Test an optional multi-instance execution with
+  inbox rule. `user_tasks` autovacuums once dead rows reach 1% of the table
+  (`HasStorageParameter`, migration `LowerUserTaskVacuumThreshold`, which keeps a value the
+  deployment set itself): a GIN scan cannot mark an entry dead, so every pool inbox reads
+  the entry of each task that left its pool until a vacuum. Give a GIN index on another
+  often-updated table the same check. Task management decides its manager-role check once
+  per definition version. Test an optional multi-instance execution with
   `ut."MultiInstanceExecutionId" IS NULL`, not `mie."Id" IS NULL` after the left join,
   whose estimate made PostgreSQL join every open task one at a time. The node-execution search
   sorts the set of matches for a page when it has at most 2,000,000. `SearchReadScope`
@@ -2276,6 +2280,36 @@ Storage follows the hybrid design:
   reject pruned instances. A policy change cannot restore deleted data or
   reactivation. Apply the migration and upgrade all API/Worker replicas before
   enabling retention; mixed legacy cleanup workers are unsupported.
+  - **Finish-order scan (PERF-01 phase 3).** The six tables of the four instance
+    history categories are read in `("FinishedAt", "Id")` order from a position
+    per table in `retention_coordinator."ScanPositionsJson"`
+    (`RetentionRepository.InstanceScan.cs`). Only an instance whose rows were all
+    read moves a position; one with more rows than a batch keeps a row position,
+    and the position waits before it. Each run takes a fresh cutoff; a position
+    never lies after a cutoff, so it never passes an instance that can still
+    finish before one. Never reintroduce a scan from the lowest instance id.
+  - **Lock order of a batch.** Coordinator, policy (`FOR SHARE`), then the
+    instances that own a row to delete, by id, `FOR UPDATE SKIP LOCKED` and
+    checked again under the lock; then, for shared revisions, catalog rows in
+    ordinal key order. Retention never waits for an instance, rows, deletion,
+    markers, positions, and the queue commit in one transaction, and a pruned
+    instance's `UpdatedAt` moves (its revision for reactivation and the diagram).
+  - **Revisit queue.** `retention_revisits` (`TableName`, `InstanceId`, no foreign
+    key) holds instances behind a position that still need a visit: one that was
+    locked when its scan reached it, and one whose row another category's
+    deletion released (`QueueReleasedAsync`: a deleted variable row's node visit
+    and update audit, a deleted shared revision's node visit). Each run takes a
+    table's queue first. **A new protection that can end later must queue a
+    revisit in the same transaction that ends it**, or the released row stays
+    forever. `RetentionRulesComparisonTests` compares what retention leaves with
+    a fixpoint of the rules; extend its rules and data with any new protection.
+  - **Turns.** A category's turn ends after 30 seconds of database work
+    (`RetentionExecutionOptions.CategoryTurnMilliseconds`); a run that ends with a
+    category at its turn makes the next run due at once. The Worker waits the
+    longer of `RetentionBatchDelayMilliseconds` and three times the batch's work
+    (`RetentionTickResult.WorkMilliseconds`). The preview answers within 3 seconds
+    and counts from the positions; a statement it runs out of time on, or a lock
+    wait, ends it with `isLowerBound`, never a `500`.
 
 Definitions are versioned: `POST /api/workflows` creates v1, `PUT
 /api/workflows/{id}` creates a new immutable version, and only a *published*

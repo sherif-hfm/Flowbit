@@ -15,10 +15,29 @@ public static class RetentionCategories
     public static readonly string[] All = [WorkflowHistory, VariableHistory, NodeActivity,
         AdministrativeAudits, SharedVariableHistory, CompletedJobs, ResolvedIncidents,
         WebhookDeliveries, LifecycleEvents, SignalBroadcasts];
+
+    /// <summary>The history categories, which keep their records forever until a period is set.</summary>
+    public static readonly string[] History = [WorkflowHistory, VariableHistory, NodeActivity,
+        AdministrativeAudits, SharedVariableHistory];
+
+    /// <summary>
+    /// True while every history category keeps forever, so the database grows with every finished
+    /// instance. The Retention page and the Worker's startup log say so.
+    /// </summary>
+    public static bool KeepsAllHistoryForever(IEnumerable<RetentionPolicyDto> policies) =>
+        !policies.Any(policy => History.Contains(policy.Category, StringComparer.Ordinal) && policy.RetentionDays is not null);
 }
 
+/// <summary>A deployment-wide retention policy for one category.</summary>
+/// <param name="Category">The category, one of <see cref="RetentionCategories.All"/>.</param>
+/// <param name="RetentionDays">Whole days after which records become eligible; null keeps them forever.</param>
+/// <param name="Revision">The policy's revision, which an update must name.</param>
+/// <param name="UpdatedAt">When the policy last changed.</param>
+/// <param name="UpdatedBy">Who last changed it; null for defaults.</param>
+/// <param name="IsInitialized">False until the Worker has set an operational default.</param>
+/// <param name="ProcessedThrough">For the four instance history categories, the finish time up to which retention has dealt with finished instances: history of instances finished before it is removed, except what stays protected. Null before the category's first scan, and for the other categories.</param>
 public sealed record RetentionPolicyDto(string Category, int? RetentionDays, long Revision,
-    DateTimeOffset UpdatedAt, string? UpdatedBy, bool IsInitialized);
+    DateTimeOffset UpdatedAt, string? UpdatedBy, bool IsInitialized, DateTimeOffset? ProcessedThrough = null);
 
 public sealed record UpdateRetentionPolicyRequest(int? RetentionDays, long ExpectedRevision);
 

@@ -12,14 +12,18 @@ namespace Flowbit.Infrastructure.Repositories;
 /// <summary>
 /// Database-owned maintenance. Each tick owns the singleton coordinator before
 /// taking instance locks and (for shared revisions) catalog locks. Runtime never
-/// takes the coordinator lock. Cursors, deletions and truncation markers commit
-/// together, so another replica can safely resume an expired lease.
+/// takes the coordinator lock. Scan positions, the revisit queue, deletions, and
+/// truncation markers commit together, so another replica can safely resume an
+/// expired lease.
 /// </summary>
-public sealed class RetentionRepository(RetentionDataSource source, TimeProvider timeProvider)
+/// <remarks>
+/// The four instance history categories scan finished instances in finish order from a saved
+/// position (<see cref="ProcessInstanceTableAsync"/>); the other categories keep their id scan
+/// with a captured frontier.
+/// </remarks>
+public sealed partial class RetentionRepository(RetentionDataSource source, TimeProvider timeProvider)
     : IRetentionRepository
 {
-    private const int PreviewLimit = 10_000;
-    private const int MaximumCategoryBatches = 20;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly string[] ExecutionOrder = [RetentionCategories.WorkflowHistory,
         RetentionCategories.VariableHistory, RetentionCategories.SharedVariableHistory,
@@ -34,8 +38,10 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         await using var connection = await source.DataSource.OpenConnectionAsync(cancellationToken);
         var policies = await ReadPoliciesAsync(connection, null, cancellationToken);
         var state = await ReadStateAsync(connection, null, false, cancellationToken);
-        return new(policies, state?.Current?.ToDto(), state?.Last?.ToDto(),
-            state?.NextScheduledAt, state?.WorkerLastSeenAt);
+        var positions = state?.Positions ?? [];
+        return new(policies.Select(policy => policy with { ProcessedThrough = ProcessedThrough(policy.Category, positions) })
+                .ToArray(),
+            state?.Current?.ToDto(), state?.Last?.ToDto(), state?.NextScheduledAt, state?.WorkerLastSeenAt);
     }
 
     public async Task<RetentionPolicyDto> UpdatePolicyAsync(string category,
@@ -89,87 +95,6 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         await transaction.CommitAsync(cancellationToken);
     }
 
-    public async Task<RetentionPreviewDto> PreviewAsync(PreviewRetentionRequest request, CancellationToken cancellationToken)
-    {
-        Validate(request.Category, request.RetentionDays);
-        var now = timeProvider.GetUtcNow();
-        if (request.RetentionDays is null) return new(request.Category, null, [], false, now);
-        var cutoff = now.AddDays(-request.RetentionDays.Value);
-        await using var connection = await source.DataSource.OpenConnectionAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await ConfigureTimeoutsAsync(connection, transaction, 5, 500, cancellationToken);
-        var counts = new List<RetentionTablePreviewDto>();
-        var limited = false;
-        foreach (var spec in Tables(request.Category))
-        {
-            var from = spec.Kind is TableKind.Instance or TableKind.Shared
-                ? $"flowbit.{spec.Name} t LEFT JOIN flowbit.workflow_instances i ON i.\"Id\"=t.\"InstanceId\""
-                : $"flowbit.{spec.Name} t";
-            var age = AgePredicate(spec);
-            await using var command = Command(connection, transaction, $"""
-                SELECT "Protected" FROM (
-                    SELECT ({spec.Protection}) AS "Protected" FROM {from}
-                    WHERE {age} ORDER BY t."Id" LIMIT {PreviewLimit + 1}
-                ) sample
-                """);
-            Add(command, "cutoff", cutoff);
-            long eligible = 0, pinned = 0;
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                if (eligible + pinned == PreviewLimit) { limited = true; break; }
-                if (reader.GetBoolean(0)) pinned++; else eligible++;
-            }
-            counts.Add(new(spec.Name, eligible, pinned));
-        }
-        if (request.Category == RetentionCategories.CompletedJobs)
-        {
-            var jobs = Tables(request.Category)[0];
-            await using var attempts = Command(connection, transaction, $"""
-                WITH sampled_jobs AS (
-                    SELECT t."Id",({jobs.Protection}) AS protected FROM flowbit.workflow_jobs t
-                    WHERE {AgePredicate(jobs)} ORDER BY t."Id" LIMIT {PreviewLimit}
-                )
-                SELECT j.protected FROM flowbit.workflow_job_attempts a
-                JOIN sampled_jobs j ON j."Id"=a."JobId"
-                ORDER BY a."Id" LIMIT {PreviewLimit + 1}
-                """);
-            Add(attempts, "cutoff", cutoff);
-            long eligible = 0, pinned = 0;
-            await using var reader = await attempts.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                if (eligible + pinned == PreviewLimit) { limited = true; break; }
-                if (reader.GetBoolean(0)) pinned++; else eligible++;
-            }
-            counts.Insert(1, new("workflow_job_attempts", eligible, pinned));
-        }
-        if (request.Category == RetentionCategories.WebhookDeliveries)
-        {
-            var deliveries = Tables(request.Category)[0];
-            await using var attempts = Command(connection, transaction, $"""
-                WITH sampled AS (
-                    SELECT t."Id",({deliveries.Protection}) AS protected FROM flowbit.webhook_deliveries t
-                    WHERE {AgePredicate(deliveries)} ORDER BY t."Id" LIMIT {PreviewLimit}
-                )
-                SELECT s.protected FROM flowbit.webhook_delivery_attempts a
-                JOIN sampled s ON s."Id"=a."DeliveryId"
-                ORDER BY a."Id" LIMIT {PreviewLimit + 1}
-                """);
-            Add(attempts, "cutoff", cutoff);
-            long eligible = 0, pinned = 0;
-            await using var reader = await attempts.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                if (eligible + pinned == PreviewLimit) { limited = true; break; }
-                if (reader.GetBoolean(0)) pinned++; else eligible++;
-            }
-            counts.Insert(0, new("webhook_delivery_attempts", eligible, pinned));
-        }
-        await transaction.CommitAsync(cancellationToken);
-        return new(request.Category, cutoff, counts, limited, now);
-    }
-
     public async Task<RetentionRunDto> RequestRunAsync(string actor, CancellationToken cancellationToken)
     {
         actor = RequireActor(actor);
@@ -193,18 +118,24 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         if (options.BatchSize is < 1 or > 1000 || options.MaxRunnableJobs < 1
             || options.MaxQueueLagSeconds < 1 || options.StatementTimeoutSeconds is < 1 or > 30
             || options.LockTimeoutMilliseconds is < 1 or > 5000
+            || options.CategoryTurnMilliseconds is < 1 or > 600_000 || options.MaxCategoryBatches is < 1
             || string.IsNullOrWhiteSpace(options.WorkerId) || options.WorkerId.Length > 300)
             throw new ArgumentOutOfRangeException(nameof(options), "Invalid retention execution limits.");
         var fence = new AttemptFence();
+        var work = Stopwatch.StartNew();
         try
         {
-            return await ProcessCoreAsync(options, fence, cancellationToken);
+            var result = await ProcessCoreAsync(options, fence, cancellationToken);
+            return result with { WorkMilliseconds = work.ElapsedMilliseconds };
         }
         catch (PostgresException exception) when (exception.SqlState is "57014" or "55P03" or "40P01")
         {
-            // The transaction (including cursor) has rolled back. A future tick retries it.
+            // The transaction (including positions and queue) has rolled back. A future tick retries it.
             await RecordOutcomeAsync(fence, failed: false, cancellationToken);
-            return new(true, false, true, Message: "Maintenance paused because the database is busy.");
+            return new(true, false, true, Message: "Maintenance paused because the database is busy.")
+            {
+                WorkMilliseconds = work.ElapsedMilliseconds
+            };
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -279,10 +210,14 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
             await transaction.CommitAsync(ct);
             return new(true, true, false);
         }
-        if (category.BatchCount >= MaximumCategoryBatches || category.ElapsedMilliseconds >= 30_000)
+        // A category's turn ends after its database work time, so a backlog in one category delays
+        // each other category by one turn at most; a run that ends with a category at its turn makes
+        // the next run due at once (Finish).
+        if (category.ElapsedMilliseconds >= options.CategoryTurnMilliseconds
+            || category.BatchCount >= options.MaxCategoryBatches)
         {
             category.Status = "budgetReached";
-            category.Message = "The per-run maintenance budget was reached. The next run continues from this scan position.";
+            category.Message = "This category used its turn. The next run continues at once.";
             await SaveStateAsync(connection, transaction, state, ct);
             await transaction.CommitAsync(ct);
             return new(true, true, false);
@@ -299,38 +234,53 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         run.Status = "running"; run.Message = null; category.Status = "running";
         var specs = Tables(category.Category);
         var elapsed = Stopwatch.StartNew();
-        if (category.TableUpperIds.Count == 0)
+        BatchResult result;
+        if (IsInstanceCategory(category.Category))
         {
-            // Capture a finite table frontier before the first deletion. In
-            // particular, age-independent orphan snapshot cleanup must not
-            // chase new snapshots forever across budget continuations.
-            foreach (var spec in specs)
+            // The tables of one category take turns, batch by batch, until each has reached the cutoff.
+            var index = NextInstanceTable(category, specs);
+            result = await ProcessInstanceTableAsync(connection, transaction, specs[index], category, state,
+                options.BatchSize, now, ct);
+            if (result.Done && !category.CompletedTables.Contains(specs[index].Name))
+                category.CompletedTables.Add(specs[index].Name);
+            category.TableIndex = (index + 1) % specs.Length;
+            if (specs.All(spec => category.CompletedTables.Contains(spec.Name))) category.Status = "succeeded";
+        }
+        else
+        {
+            if (category.TableUpperIds.Count == 0)
             {
-                if (IsWebhookTable(spec))
+                // Capture a finite table frontier before the first deletion. In
+                // particular, age-independent orphan snapshot cleanup must not
+                // chase new snapshots forever across budget continuations.
+                foreach (var spec in specs)
                 {
-                    // Webhook rows age from a fixed cutoff on settled or recorded time; the
-                    // eligible set is finite without an id frontier.
-                    category.TableUpperIds[spec.Name] = 0;
-                    continue;
+                    if (IsWebhookTable(spec))
+                    {
+                        // Webhook rows age from a fixed cutoff on settled or recorded time; the
+                        // eligible set is finite without an id frontier.
+                        category.TableUpperIds[spec.Name] = 0;
+                        continue;
+                    }
+                    await using var upper = Command(connection, transaction,
+                        $"SELECT COALESCE((SELECT \"Id\" FROM flowbit.{spec.Name} ORDER BY \"Id\" DESC LIMIT 1),0)");
+                    category.TableUpperIds[spec.Name] = Convert.ToInt64(await upper.ExecuteScalarAsync(ct));
                 }
-                await using var upper = Command(connection, transaction,
-                    $"SELECT COALESCE((SELECT \"Id\" FROM flowbit.{spec.Name} ORDER BY \"Id\" DESC LIMIT 1),0)");
-                category.TableUpperIds[spec.Name] = Convert.ToInt64(await upper.ExecuteScalarAsync(ct));
+            }
+            result = await ProcessTableAsync(connection, transaction, specs[category.TableIndex],
+                category, state, options.BatchSize, now, ct);
+            if (result.Done)
+            {
+                category.TableIndex++;
+                category.OwnerCursor = 0; category.RowCursor = 0;
+                if (category.TableIndex == specs.Length) category.Status = "succeeded";
             }
         }
-        var result = await ProcessTableAsync(connection, transaction, specs[category.TableIndex],
-            category, options.BatchSize, now, ct);
         category.DeletedRows += result.Deleted;
         category.ProtectedRows += result.Protected;
         run.BatchCount++;
         category.BatchCount++;
         category.ElapsedMilliseconds += elapsed.ElapsedMilliseconds;
-        if (result.Done)
-        {
-            category.TableIndex++;
-            category.OwnerCursor = 0; category.RowCursor = 0;
-            if (category.TableIndex == specs.Length) category.Status = "succeeded";
-        }
         await SaveStateAsync(connection, transaction, state, ct);
         await transaction.CommitAsync(ct);
         return new(true, true, false, result.Deleted)
@@ -340,28 +290,38 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         };
     }
 
+    private static int NextInstanceTable(CategoryDocument category, TableSpec[] specs)
+    {
+        for (var step = 0; step < specs.Length; step++)
+        {
+            var index = (Math.Max(category.TableIndex, 0) + step) % specs.Length;
+            if (!category.CompletedTables.Contains(specs[index].Name)) return index;
+        }
+        return 0;
+    }
+
     private async Task<BatchResult> ProcessTableAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        TableSpec spec, CategoryDocument category, int batchSize, DateTimeOffset now, CancellationToken ct)
+        TableSpec spec, CategoryDocument category, Coordinator state, int batchSize, DateTimeOffset now,
+        CancellationToken ct)
     {
         if (IsWebhookTable(spec))
         {
             return await DeleteWebhookBatchAsync(connection, transaction, spec, category.Cutoff!.Value, batchSize, ct);
         }
-        if (spec.Kind is TableKind.Instance or TableKind.Shared)
+        if (spec.Kind is TableKind.Shared)
         {
             var ownerId = await NextInstanceAsync(connection, transaction, spec, category, ct);
             if (ownerId is not null)
             {
                 if (category.OwnerCursor != ownerId) category.RowCursor = 0;
                 category.OwnerCursor = ownerId.Value;
-                return await DeleteSampleAsync(connection, transaction, spec, category, batchSize, ownerId, now, ct);
+                return await DeleteSampleAsync(connection, transaction, spec, category, state, batchSize, ownerId, now, ct);
             }
-            if (spec.Kind == TableKind.Instance) return new(0, 0, true);
             // Shared writes without an owning instance use their own creation time.
             // A negative owner cursor denotes the separate global-revision pass.
             if (category.OwnerCursor >= 0) { category.OwnerCursor = -1; category.RowCursor = 0; }
         }
-        return await DeleteSampleAsync(connection, transaction, spec, category, batchSize, null, now, ct);
+        return await DeleteSampleAsync(connection, transaction, spec, category, state, batchSize, null, now, ct);
     }
 
     private static async Task<long?> NextInstanceAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -384,7 +344,8 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
     }
 
     private static async Task<BatchResult> DeleteSampleAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        TableSpec spec, CategoryDocument category, int batchSize, long? instanceId, DateTimeOffset now, CancellationToken ct)
+        TableSpec spec, CategoryDocument category, Coordinator state, int batchSize, long? instanceId,
+        DateTimeOffset now, CancellationToken ct)
     {
         var predicate = instanceId is not null ? "t.\"InstanceId\"=@instance AND t.\"Id\">@row"
             : spec.Kind == TableKind.Shared ? "t.\"InstanceId\" IS NULL AND t.\"CreatedAt\"<@cutoff AND t.\"Id\">@row"
@@ -450,14 +411,19 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
                 or TableKind.SignalBroadcasts
                 ? $" AND ({AgePredicate(spec)})" : "";
             var removed = new List<long>();
+            var releasedVisits = new List<long>();
             await using (var delete = Command(connection, transaction, $"""
                 DELETE FROM flowbit.{spec.Name} t WHERE t."Id"=ANY(@ids) AND NOT ({spec.Protection})
-                {deleteAge} RETURNING t."Id"
+                {deleteAge} RETURNING t."Id", {(spec.Kind == TableKind.Shared ? "t.\"NodeExecutionId\"" : "NULL::bigint")}
                 """))
             {
                 Add(delete, "ids", ids); Add(delete, "cutoff", category.Cutoff!.Value);
                 await using var reader = await delete.ExecuteReaderAsync(ct);
-                while (await reader.ReadAsync(ct)) removed.Add(reader.GetInt64(0));
+                while (await reader.ReadAsync(ct))
+                {
+                    removed.Add(reader.GetInt64(0));
+                    if (!reader.IsDBNull(1)) releasedVisits.Add(reader.GetInt64(1));
+                }
             }
             deleted = removed.Count;
             counts[spec.Name] = deleted;
@@ -468,20 +434,7 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
             }
             if (deleted > 0 && instanceId is not null)
             {
-                await using var mark = Command(connection, transaction, """
-                    UPDATE flowbit.workflow_instances SET "HistoryPrunedAt"=COALESCE("HistoryPrunedAt",@now),
-                        "NodeActivityPrunedAt"=CASE WHEN @node_activity
-                            THEN COALESCE("NodeActivityPrunedAt",@now) ELSE "NodeActivityPrunedAt" END,
-                        "UpdatedAt"=@now WHERE "Id"=@id
-                    """);
-                Add(mark, "now", now); Add(mark, "id", instanceId.Value);
-                Add(mark, "node_activity", spec.Name == "node_executions");
-                await mark.ExecuteNonQueryAsync(ct);
-                if (spec.Name == "instance_history")
-                {
-                    await ClearSettledCallSnapshotsAsync(connection, transaction, instanceId.Value, now, ct);
-                    await ClearSettledAutomaticBodyPayloadsAsync(connection, transaction, instanceId.Value, ct);
-                }
+                await MarkInstancesAsync(connection, transaction, [instanceId.Value], nodeActivity: false, now, ct);
             }
             if (deleted > 0 && sharedIds.Length > 0)
             {
@@ -493,6 +446,9 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
                 Add(mark, "now", now); Add(mark, "ids", sharedIds);
                 await mark.ExecuteNonQueryAsync(ct);
             }
+            // A shared revision pins the node visit that wrote it; once it goes, a node-activity
+            // scan that has passed that visit's instance must visit it again.
+            await QueueReleasedAsync(connection, transaction, state, NodeExecutionsTable, releasedVisits, ct);
         }
         category.RowCursor = rows[^1].Id;
         return new(deleted, rows.LongCount(row => row.Protected), false, counts);
@@ -558,27 +514,47 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
     private static bool IsWebhookTable(TableSpec spec) =>
         spec.Kind is TableKind.WebhookDeliveries or TableKind.LifecycleEvents;
 
+    /// <summary>
+    /// Sets the pruned markers of instances that lost a row, in one statement: <c>HistoryPrunedAt</c>
+    /// always, <c>NodeActivityPrunedAt</c> when the rows were node visits. Each keeps its first time;
+    /// <c>UpdatedAt</c> moves, as the instance's revision.
+    /// </summary>
+    private static async Task MarkInstancesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        long[] instanceIds, bool nodeActivity, DateTimeOffset now, CancellationToken ct)
+    {
+        if (instanceIds.Length == 0) return;
+        await using var mark = Command(connection, transaction, """
+            UPDATE flowbit.workflow_instances SET "HistoryPrunedAt"=COALESCE("HistoryPrunedAt",@now),
+                "NodeActivityPrunedAt"=CASE WHEN @node_activity
+                    THEN COALESCE("NodeActivityPrunedAt",@now) ELSE "NodeActivityPrunedAt" END,
+                "UpdatedAt"=@now WHERE "Id"=ANY(@ids)
+            """);
+        Add(mark, "now", now); Add(mark, "ids", instanceIds);
+        Add(mark, "node_activity", nodeActivity);
+        await mark.ExecuteNonQueryAsync(ct);
+    }
+
     // The invocation row stays for the instance's lifetime as the parent/child relationship;
     // only its bulky captured values go, and only after settlement. A terminal parent has no
     // unsettled calls, so this never touches a result that still awaits delivery.
     private static async Task ClearSettledCallSnapshotsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        long parentInstanceId, DateTimeOffset now, CancellationToken ct)
+        long[] parentInstanceIds, DateTimeOffset now, CancellationToken ct)
     {
         await using var results = Command(connection, transaction, """
             UPDATE flowbit.call_activity_results r SET "OutputValuesJson"=NULL
             FROM flowbit.call_activity_executions c
-            WHERE r."InvocationId"=c."Id" AND c."ParentInstanceId"=@id
+            WHERE r."InvocationId"=c."Id" AND c."ParentInstanceId"=ANY(@ids)
               AND c."State" IN ('completed','failed','cancelled') AND r."OutputValuesJson" IS NOT NULL
             """);
-        Add(results, "id", parentInstanceId);
+        Add(results, "ids", parentInstanceIds);
         await results.ExecuteNonQueryAsync(ct);
         await using var invocations = Command(connection, transaction, """
             UPDATE flowbit.call_activity_executions SET "ContractJson"=NULL, "InputValuesJson"=NULL,
                 "SnapshotsPrunedAt"=@now
-            WHERE "ParentInstanceId"=@id AND "State" IN ('completed','failed','cancelled')
+            WHERE "ParentInstanceId"=ANY(@ids) AND "State" IN ('completed','failed','cancelled')
               AND "SnapshotsPrunedAt" IS NULL
             """);
-        Add(invocations, "id", parentInstanceId); Add(invocations, "now", now);
+        Add(invocations, "ids", parentInstanceIds); Add(invocations, "now", now);
         await invocations.ExecuteNonQueryAsync(ct);
     }
 
@@ -587,24 +563,24 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
     // FlowInfo inside it. Item results stay on their rows; staging payloads are
     // normally cleared at settlement, and this also clears older rows.
     private static async Task ClearSettledAutomaticBodyPayloadsAsync(NpgsqlConnection connection,
-        NpgsqlTransaction transaction, long instanceId, CancellationToken ct)
+        NpgsqlTransaction transaction, long[] instanceIds, CancellationToken ct)
     {
         await using var snapshots = Command(connection, transaction, """
             UPDATE flowbit.workflow_job_snapshots s SET "VariablesJson"='{}'::jsonb, "InvocationJson"=NULL,
                 "FlowInfoJson"=NULL, "SizeBytes"=2
             FROM flowbit.multi_instance_executions b
-            WHERE b."InputSnapshotId"=s."Id" AND b."InstanceId"=@id AND b."ActivityKind"<>'userTask'
+            WHERE b."InputSnapshotId"=s."Id" AND b."InstanceId"=ANY(@ids) AND b."ActivityKind"<>'userTask'
               AND b."Status"<>'active' AND (s."VariablesJson"<>'{}'::jsonb OR s."InvocationJson" IS NOT NULL)
             """);
-        Add(snapshots, "id", instanceId);
+        Add(snapshots, "ids", instanceIds);
         await snapshots.ExecuteNonQueryAsync(ct);
         await using var items = Command(connection, transaction, """
             UPDATE flowbit.multi_instance_activity_items i SET "StagedInputJson"=NULL, "CandidateJson"=NULL
             FROM flowbit.multi_instance_executions b
-            WHERE i."MultiInstanceExecutionId"=b."Id" AND b."InstanceId"=@id AND b."Status"<>'active'
+            WHERE i."MultiInstanceExecutionId"=b."Id" AND b."InstanceId"=ANY(@ids) AND b."Status"<>'active'
               AND (i."StagedInputJson" IS NOT NULL OR i."CandidateJson" IS NOT NULL)
             """);
-        Add(items, "id", instanceId);
+        Add(items, "ids", instanceIds);
         await items.ExecuteNonQueryAsync(ct);
     }
 
@@ -669,10 +645,12 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         Categories = ExecutionOrder.Select(key =>
         {
             var policy = policies.Single(item => item.Category == key);
-            var bookmark = previous?.Categories.SingleOrDefault(item => item.Category == key
-                && item.PolicyRevision == policy.Revision && item.Status == "budgetReached");
+            // The instance history categories continue from their saved scan positions, which
+            // the coordinator row keeps between runs, and take a fresh cutoff each run.
+            var bookmark = IsInstanceCategory(key) ? null : previous?.Categories.SingleOrDefault(item =>
+                item.Category == key && item.PolicyRevision == policy.Revision && item.Status == "budgetReached");
             return new CategoryDocument { Category = key, PolicyRevision = policy.Revision,
-                // A budget continuation is one scan spread across hourly runs.
+                // A budget continuation of an id scan is one scan spread across runs.
                 // Keep its original eligibility horizon so newly aging owners
                 // cannot indefinitely extend an early table ahead of later ones.
                 Cutoff = bookmark?.Cutoff
@@ -686,10 +664,13 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
 
     private static void Finish(Coordinator state, DateTimeOffset now, string status)
     {
-        state.Current!.Status = status; state.Current.CompletedAt = now;
+        var continues = state.Current!.Categories.Any(item => item.Status == "budgetReached");
+        state.Current.Status = status; state.Current.CompletedAt = now;
         state.Last = state.Current; state.Current = null;
         state.LeaseOwner = null; state.LeaseExpiresAt = null;
-        state.NextScheduledAt = now.AddHours(1);
+        // A run that ended with a category at its turn continues at once; otherwise the next
+        // scheduled run is an hour after this one ended.
+        state.NextScheduledAt = continues ? now : now.AddHours(1);
     }
 
     private static async Task<List<RetentionPolicyDto>> ReadPoliciesAsync(NpgsqlConnection connection,
@@ -714,7 +695,7 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
     {
         await using var command = Command(connection, transaction, """
             SELECT "CurrentRunJson"::text,"LastRunJson"::text,"NextScheduledAt","WorkerLastSeenAt",
-                "LeaseOwner","LeaseGeneration","LeaseExpiresAt"
+                "LeaseOwner","LeaseGeneration","LeaseExpiresAt","ScanPositionsJson"::text
             FROM flowbit.retention_coordinator WHERE "Id"=1
             """ + (forUpdate ? " FOR UPDATE" + (skipLocked ? " SKIP LOCKED" : "") : ""));
         await using var reader = await command.ExecuteReaderAsync(ct);
@@ -726,7 +707,9 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
             NextScheduledAt = reader.GetFieldValue<DateTimeOffset>(2),
             WorkerLastSeenAt = reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3),
             LeaseOwner = reader.IsDBNull(4) ? null : reader.GetString(4), LeaseGeneration = reader.GetInt64(5),
-            LeaseExpiresAt = reader.IsDBNull(6) ? null : reader.GetFieldValue<DateTimeOffset>(6)
+            LeaseExpiresAt = reader.IsDBNull(6) ? null : reader.GetFieldValue<DateTimeOffset>(6),
+            Positions = reader.IsDBNull(7) ? []
+                : JsonSerializer.Deserialize<Dictionary<string, TablePosition>>(reader.GetString(7), JsonOptions) ?? []
         };
     }
 
@@ -735,22 +718,28 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         await using var command = Command(connection, transaction, """
             UPDATE flowbit.retention_coordinator SET "CurrentRunJson"=@current,"LastRunJson"=@last,
                 "NextScheduledAt"=@next,"WorkerLastSeenAt"=@seen,"LeaseOwner"=@owner,
-                "LeaseGeneration"=@generation,"LeaseExpiresAt"=@expires WHERE "Id"=1
+                "LeaseGeneration"=@generation,"LeaseExpiresAt"=@expires,"ScanPositionsJson"=@positions WHERE "Id"=1
             """);
         Add(command, "current", state.Current is null ? null : JsonSerializer.Serialize(state.Current, JsonOptions), NpgsqlDbType.Jsonb);
         Add(command, "last", state.Last is null ? null : JsonSerializer.Serialize(state.Last, JsonOptions), NpgsqlDbType.Jsonb);
         Add(command, "next", state.NextScheduledAt); Add(command, "seen", state.WorkerLastSeenAt, NpgsqlDbType.TimestampTz);
         Add(command, "owner", state.LeaseOwner, NpgsqlDbType.Text); Add(command, "generation", state.LeaseGeneration);
         Add(command, "expires", state.LeaseExpiresAt, NpgsqlDbType.TimestampTz);
+        Add(command, "positions", state.Positions.Count == 0 ? null : JsonSerializer.Serialize(state.Positions, JsonOptions),
+            NpgsqlDbType.Jsonb);
         await command.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task ConfigureTimeoutsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        int seconds, int lockMilliseconds, CancellationToken ct)
+        int seconds, int lockMilliseconds, CancellationToken ct) =>
+        await ConfigureTimeoutsInMillisecondsAsync(connection, transaction, seconds * 1000, lockMilliseconds, ct);
+
+    private static async Task ConfigureTimeoutsInMillisecondsAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, long statementMilliseconds, int lockMilliseconds, CancellationToken ct)
     {
         await using var command = Command(connection, transaction,
             "SELECT set_config('statement_timeout',@statement,true), set_config('lock_timeout',@lock,true)");
-        Add(command, "statement", $"{seconds * 1000}ms"); Add(command, "lock", $"{lockMilliseconds}ms");
+        Add(command, "statement", $"{statementMilliseconds}ms"); Add(command, "lock", $"{lockMilliseconds}ms");
         await command.ExecuteNonQueryAsync(ct);
     }
 
@@ -794,6 +783,13 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         _ => "TRUE"
     };
 
+    private static bool IsInstanceCategory(string category) => category is RetentionCategories.WorkflowHistory
+        or RetentionCategories.VariableHistory or RetentionCategories.NodeActivity
+        or RetentionCategories.AdministrativeAudits;
+
+    private const string NodeExecutionsTable = "node_executions";
+    private const string VariableUpdatesTable = "instance_variable_updates";
+
     private static TableSpec[] Tables(string category) => category switch
     {
         RetentionCategories.WorkflowHistory => [
@@ -801,9 +797,11 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
             new("sequence_flow_occurrences", TableKind.Instance, "FALSE")],
         RetentionCategories.VariableHistory => [new("instance_variables", TableKind.Instance,
             "EXISTS (SELECT 1 FROM flowbit.instance_variable_current_values v WHERE v.\"InstanceId\"=t.\"InstanceId\" AND v.\"SourceVariableId\"=t.\"Id\")")],
-        RetentionCategories.NodeActivity => [new("node_executions", TableKind.Instance,
+        // A node visit's protection can end later: a variable row or a shared revision that refers
+        // to it may go in another category. Those deletions queue the instance again (QueueReleasedAsync).
+        RetentionCategories.NodeActivity => [new(NodeExecutionsTable, TableKind.Instance,
             "t.\"Status\" NOT IN ('completed','cancelled','faulted','merged') OR EXISTS (SELECT 1 FROM flowbit.execution_tokens e WHERE e.\"CurrentNodeExecutionId\"=t.\"Id\") OR EXISTS (SELECT 1 FROM flowbit.instance_variables v WHERE v.\"NodeExecutionId\"=t.\"Id\") OR EXISTS (SELECT 1 FROM flowbit.shared_variable_revisions r WHERE r.\"NodeExecutionId\"=t.\"Id\")")],
-        RetentionCategories.AdministrativeAudits => [new("instance_variable_updates", TableKind.Instance,
+        RetentionCategories.AdministrativeAudits => [new(VariableUpdatesTable, TableKind.Instance,
             "t.\"IdempotencyKey\" IS NOT NULL OR t.\"BatchId\" IS NOT NULL OR EXISTS (SELECT 1 FROM flowbit.instance_variables v WHERE v.\"InstanceVariableUpdateAuditId\"=t.\"Id\")"),
             new("workflow_instance_version_changes", TableKind.Instance, "t.\"BatchId\" IS NOT NULL")],
         RetentionCategories.SharedVariableHistory => [new("shared_variable_revisions", TableKind.Shared,
@@ -832,6 +830,7 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         public string? LeaseOwner { get; set; }
         public long LeaseGeneration { get; set; }
         public DateTimeOffset? LeaseExpiresAt { get; set; }
+        public Dictionary<string, TablePosition> Positions { get; set; } = [];
     }
 
     private sealed class AttemptFence
@@ -873,5 +872,34 @@ public sealed class RetentionRepository(RetentionDataSource source, TimeProvider
         public Dictionary<string, long> TableUpperIds { get; set; } = [];
         public int BatchCount { get; set; }
         public long ElapsedMilliseconds { get; set; }
+
+        /// <summary>Instance tables whose scan reached this run's cutoff.</summary>
+        public List<string> CompletedTables { get; set; } = [];
+
+        /// <summary>This run's pass over each instance table's revisit queue.</summary>
+        public Dictionary<string, RevisitCursor> Revisits { get; set; } = [];
+    }
+
+    /// <summary>
+    /// Where an instance table's scan stands, saved on the coordinator row between runs: the finish
+    /// time and id of the last finished instance it has dealt with, and, while an instance has more
+    /// rows than one batch reads, that instance and the last row read. The position waits before
+    /// such an instance until all its rows are read.
+    /// </summary>
+    public sealed class TablePosition
+    {
+        public DateTimeOffset? FinishedAt { get; set; }
+        public long InstanceId { get; set; }
+        public long? PartialInstanceId { get; set; }
+        public long PartialRowId { get; set; }
+    }
+
+    /// <summary>A run's pass over one table's revisit queue, in instance id order.</summary>
+    public sealed class RevisitCursor
+    {
+        public long NextInstanceId { get; set; }
+        public long? PartialInstanceId { get; set; }
+        public long PartialRowId { get; set; }
+        public bool Done { get; set; }
     }
 }

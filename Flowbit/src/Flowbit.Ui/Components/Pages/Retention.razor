@@ -160,6 +160,14 @@ else
     }
     else
     {
+        @if (RetentionCategories.KeepsAllHistoryForever(status.Policies))
+        {
+            <div class="alert alert-info" role="status" id="retention-forever-notice">
+                <strong>History is kept forever.</strong> No period is set for workflow events, variable history, node activity,
+                administrative audits, or shared-variable history, so the database grows with every finished instance.
+                Set a period with <em>Edit policy</em> below.
+            </div>
+        }
         <div class="retention-policy-grid" aria-label="Retention policies">
             @foreach (var policy in OrderedPolicies)
             {
@@ -172,6 +180,10 @@ else
                     @if (policy.IsInitialized)
                     {
                         <span class="data-subtitle">Updated @FormatTime(policy.UpdatedAt)@(string.IsNullOrWhiteSpace(policy.UpdatedBy) ? "" : $" by {policy.UpdatedBy}")</span>
+                    }
+                    @if (policy.ProcessedThrough is { } processedThrough)
+                    {
+                        <span class="data-subtitle retention-position">History removed for instances finished before @FormatTime(processedThrough)</span>
                     }
                 </section>
             }
@@ -419,7 +431,7 @@ else
         null => "No cleanup run yet",
         "queued" => "Queued", "running" => "Running", "paused" or "pausedForLoad" => "Paused due to workflow load",
         "completed" or "succeeded" => "Completed", "failed" => "Failed", "skipped" => "Skipped", "pending" => "Pending",
-        "keepForever" => "Keep forever", "budgetReached" => "Run limit reached",
+        "keepForever" => "Keep forever", "budgetReached" => "Continues in the next run",
         "policyChanged" => "Policy changed", "completedWithIssues" => "Completed with issues", _ => value
     };
     private static string StatusTone(string? value) => value switch

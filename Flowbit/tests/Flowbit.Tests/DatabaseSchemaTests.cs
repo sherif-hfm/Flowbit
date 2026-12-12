@@ -23,7 +23,7 @@ public sealed class DatabaseSchemaTests(PostgresApiFixture fixture)
             .Distinct()
             .ToArray();
 
-        Assert.Equal(74, mappedTables.Length);
+        Assert.Equal(75, mappedTables.Length);
         Assert.Contains(mappedTables, table => table.Name == "signal_catalog_entries");
         Assert.Contains(mappedTables, table => table.Name == "workflow_definition_signal_names");
         Assert.Contains(mappedTables, table => table.Name == "multi_instance_activity_items");
@@ -56,6 +56,7 @@ public sealed class DatabaseSchemaTests(PostgresApiFixture fixture)
         Assert.Contains(mappedTables, table => table.Name == "workflow_incidents");
         Assert.Contains(mappedTables, table => table.Name == "retention_policies");
         Assert.Contains(mappedTables, table => table.Name == "retention_coordinator");
+        Assert.Contains(mappedTables, table => table.Name == "retention_revisits");
         Assert.Contains(mappedTables, table => table.Name == "timer_subscriptions");
         Assert.Contains(mappedTables, table => table.Name == "conditional_boundary_subscriptions");
         Assert.Contains(mappedTables, table => table.Name == "workflow_instance_version_changes");

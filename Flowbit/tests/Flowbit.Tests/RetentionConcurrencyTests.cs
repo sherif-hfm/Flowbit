@@ -111,8 +111,9 @@ public sealed class RetentionConcurrencyTests(PostgresApiFixture fixture) : IAsy
         Assert.NotNull(lease.LeaseExpiresAt);
         clock.Advance(TimeSpan.FromSeconds(31));
 
+        // The takeover's batch may be the category's other table, which takes its turn now.
         var takeover = await repository.ProcessBatchAsync(Options(replacementWorker), CancellationToken.None);
-        Assert.Equal(1, takeover.DeletedRows);
+        Assert.True(takeover.DidWork);
         var oldOwner = await repository.ProcessBatchAsync(Options(originalWorker), CancellationToken.None);
         Assert.Equal(0, oldOwner.DeletedRows);
         Assert.False(oldOwner.DidWork);
@@ -183,9 +184,11 @@ public sealed class RetentionConcurrencyTests(PostgresApiFixture fixture) : IAsy
     }
 
     [Fact]
-    public async Task FirstBatchSqlFailureRollsBackHistoryAndMarker_AndRecordsFailureUnderTheAcquiredLease()
+    public async Task FirstBatchSqlFailureRollsBackEveryInstanceOfTheBatch_AndRecordsFailureUnderTheAcquiredLease()
     {
         var instanceId = await CreateTerminalAsync(1);
+        var neighbour = await CreateTerminalAsync(2);
+        var locked = await CreateTerminalAsync(1);
         await EnableHistoryAsync();
         await repository.RequestRunAsync("admin", CancellationToken.None);
         var suffix = Guid.NewGuid().ToString("N");
@@ -208,14 +211,28 @@ public sealed class RetentionConcurrencyTests(PostgresApiFixture fixture) : IAsy
 
         try
         {
-            var error = await Assert.ThrowsAsync<PostgresException>(() => repository.ProcessBatchAsync(Options("worker-a"), CancellationToken.None));
-            Assert.Equal("P0001", error.SqlState);
+            // The third instance is locked, so the batch would queue it; the failure undoes that too.
+            await using (var runtimeDb = fixture.CreateDbContext())
+            await using (var hold = await runtimeDb.Database.BeginTransactionAsync())
+            {
+                _ = await runtimeDb.WorkflowInstances.FromSqlInterpolated(
+                    $"SELECT * FROM flowbit.workflow_instances WHERE \"Id\"={locked} FOR UPDATE").SingleAsync();
+                var error = await Assert.ThrowsAsync<PostgresException>(() => repository.ProcessBatchAsync(
+                    Options("worker-a") with { BatchSize = 250 }, CancellationToken.None));
+                Assert.Equal("P0001", error.SqlState);
+            }
             await using var verify = fixture.CreateDbContext();
             Assert.Equal(1, await verify.InstanceHistory.CountAsync(item => item.InstanceId == instanceId));
-            Assert.Null((await verify.WorkflowInstances.SingleAsync(item => item.Id == instanceId)).HistoryPrunedAt);
+            Assert.Equal(2, await verify.InstanceHistory.CountAsync(item => item.InstanceId == neighbour));
+            Assert.Equal(1, await verify.InstanceHistory.CountAsync(item => item.InstanceId == locked));
+            Assert.All(await verify.WorkflowInstances.Where(item => item.Id == instanceId || item.Id == neighbour || item.Id == locked)
+                .ToArrayAsync(), item => Assert.Null(item.HistoryPrunedAt));
+            var coordinator = await verify.RetentionCoordinators.AsNoTracking().SingleAsync();
+            Assert.Null(coordinator.ScanPositionsJson);
+            Assert.False(await verify.RetentionRevisits.AnyAsync());
             var status = await repository.GetAsync(CancellationToken.None);
             Assert.Equal("failed", status.CurrentRun!.Categories.Single(item => item.Category == RetentionCategories.WorkflowHistory).Status);
-            Assert.Equal("worker-a", (await verify.RetentionCoordinators.AsNoTracking().SingleAsync()).LeaseOwner);
+            Assert.Equal("worker-a", coordinator.LeaseOwner);
         }
         finally
         {
@@ -236,22 +253,28 @@ public sealed class RetentionConcurrencyTests(PostgresApiFixture fixture) : IAsy
     [Fact]
     public async Task NodeDeletionAndItsCoverageMarkerRollBackTogetherWhenMarkerWriteFails()
     {
+        // Two instances in one batch: a marker that fails for one keeps both their visits.
         var instanceId = await CreateTerminalAsync(0);
+        var neighbour = await CreateTerminalAsync(0);
         DateTimeOffset originalRevision;
         await using (var db = fixture.CreateDbContext())
         {
-            var instance = await db.WorkflowInstances.SingleAsync(row => row.Id == instanceId);
-            originalRevision = instance.UpdatedAt;
-            var token = new ExecutionTokenEntity { InstanceId = instanceId, NodeId = 1, NodeName = "Visit", NodeType = "task", Status = "completed" };
-            db.ExecutionTokens.Add(token);
-            await db.SaveChangesAsync();
-            db.NodeExecutions.Add(new NodeExecutionEntity
+            foreach (var id in new[] { instanceId, neighbour })
             {
-                InstanceId = instanceId, WorkflowDefinitionId = instance.WorkflowDefinitionId, ExecutionTokenId = token.Id,
-                NodeId = 1, NodeName = "Visit", NodeType = "task", Status = "completed", CompletionReason = "normal",
-                CreatedAt = instance.CreatedAt, StartedAt = instance.CreatedAt, UpdatedAt = instance.UpdatedAt, CompletedAt = instance.FinishedAt
-            });
-            await db.SaveChangesAsync();
+                var instance = await db.WorkflowInstances.SingleAsync(row => row.Id == id);
+                originalRevision = instance.UpdatedAt;
+                var token = new ExecutionTokenEntity { InstanceId = id, NodeId = 1, NodeName = "Visit", NodeType = "task", Status = "completed" };
+                db.ExecutionTokens.Add(token);
+                await db.SaveChangesAsync();
+                db.NodeExecutions.Add(new NodeExecutionEntity
+                {
+                    InstanceId = id, WorkflowDefinitionId = instance.WorkflowDefinitionId, ExecutionTokenId = token.Id,
+                    NodeId = 1, NodeName = "Visit", NodeType = "task", Status = "completed", CompletionReason = "normal",
+                    CreatedAt = instance.CreatedAt, StartedAt = instance.CreatedAt, UpdatedAt = instance.UpdatedAt, CompletedAt = instance.FinishedAt
+                });
+                await db.SaveChangesAsync();
+            }
+            originalRevision = (await db.WorkflowInstances.SingleAsync(row => row.Id == instanceId)).UpdatedAt;
         }
         var policy = (await repository.GetAsync(default)).Policies.Single(row => row.Category == RetentionCategories.NodeActivity);
         await repository.UpdatePolicyAsync(policy.Category, new(1, policy.Revision), "admin", default);
@@ -270,14 +293,19 @@ public sealed class RetentionConcurrencyTests(PostgresApiFixture fixture) : IAsy
             """)) await create.ExecuteNonQueryAsync();
         try
         {
-            var error = await Assert.ThrowsAsync<PostgresException>(() => repository.ProcessBatchAsync(Options("worker-a"), default));
+            var error = await Assert.ThrowsAsync<PostgresException>(() => repository.ProcessBatchAsync(
+                Options("worker-a") with { BatchSize = 250 }, default));
             Assert.Equal("P0001", error.SqlState);
             await using var db = fixture.CreateDbContext();
-            Assert.Single(await db.NodeExecutions.Where(row => row.InstanceId == instanceId).ToArrayAsync());
-            var instance = await db.WorkflowInstances.SingleAsync(row => row.Id == instanceId);
-            Assert.Null(instance.NodeActivityPrunedAt);
-            Assert.Null(instance.HistoryPrunedAt);
-            Assert.Equal(originalRevision, instance.UpdatedAt);
+            foreach (var id in new[] { instanceId, neighbour })
+            {
+                Assert.Single(await db.NodeExecutions.Where(row => row.InstanceId == id).ToArrayAsync());
+                var instance = await db.WorkflowInstances.SingleAsync(row => row.Id == id);
+                Assert.Null(instance.NodeActivityPrunedAt);
+                Assert.Null(instance.HistoryPrunedAt);
+                Assert.Equal(originalRevision, instance.UpdatedAt);
+            }
+            Assert.Null((await db.RetentionCoordinators.AsNoTracking().SingleAsync()).ScanPositionsJson);
         }
         finally
         {
@@ -338,7 +366,9 @@ public sealed class RetentionConcurrencyTests(PostgresApiFixture fixture) : IAsy
             .SetProperty(item => item.LastRunJson, (string?)null)
             .SetProperty(item => item.LeaseOwner, (string?)null)
             .SetProperty(item => item.LeaseExpiresAt, (DateTimeOffset?)null)
-            .SetProperty(item => item.NextScheduledAt, DateTimeOffset.UtcNow.AddDays(1)));
+            .SetProperty(item => item.NextScheduledAt, DateTimeOffset.UtcNow.AddDays(1))
+            .SetProperty(item => item.ScanPositionsJson, (string?)null));
+        await db.RetentionRevisits.ExecuteDeleteAsync();
     }
 
     private sealed class TestClock(DateTimeOffset now) : TimeProvider

@@ -611,6 +611,49 @@ start PostgreSQL with `-c shared_preload_libraries=pg_stat_statements`, run
 `--print-token` prints an administrator's token for direct API calls, such as
 starting a [retention](../../../docs/deployment.md#retention-and-backup) run.
 
+## Retention beside the load
+
+To measure how fast [retention](../../../docs/deployment.md#how-retention-keeps-up)
+removes a backlog, and what it costs running work, set a period for the history
+categories on a database with months of history, start a run, and read its
+progress with [`sql/retention-progress.sql`](sql/retention-progress.sql): each
+instance history table's position, how many finished instances lie behind it,
+the revisit queue, and the current run's deleted rows and work time. Run the
+purchase load beside it, alternating runs with the period set and with
+**Keep forever**, and read the autovacuum runs of `node_executions` from
+`pg_stat_user_tables`. Setting a policy through the API needs a settings
+administrator; `--print-token` prints a token that holds `admin`.
+
+```powershell
+$db = 'Host=127.0.0.1;Port=55447;Database=flowbit_load;Username=flowbit;Password=load-test-only'
+$token = dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --print-token
+foreach ($category in 'workflowHistory', 'variableHistory', 'nodeActivity', 'administrativeAudits') {
+    $policy = (Invoke-RestMethod http://127.0.0.1:5017/api/retention -Headers @{ Authorization = "Bearer $token" }).policies | Where-Object category -eq $category
+    Invoke-RestMethod -Method Put "http://127.0.0.1:5017/api/retention/policies/$category" -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/json' -Body (@{ retentionDays = 240; expectedRevision = $policy.revision } | ConvertTo-Json)
+}
+Invoke-RestMethod -Method Post http://127.0.0.1:5017/api/retention/runs -Headers @{ Authorization = "Bearer $token" }
+Get-Content ./Flowbit/tools/LifecycleLoadTest/sql/retention-progress.sql | docker exec -i flowbit-load-pg psql -U flowbit -d flowbit_load
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --users 8 --duration 1800 --database $db
+```
+
+```bash
+db='Host=127.0.0.1;Port=55447;Database=flowbit_load;Username=flowbit;Password=load-test-only'
+token=$(dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --print-token)
+for category in workflowHistory variableHistory nodeActivity administrativeAudits; do
+  revision=$(curl -s -H "Authorization: Bearer $token" http://127.0.0.1:5017/api/retention | jq ".policies[] | select(.category == \"$category\") | .revision")
+  curl -s -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+    -d "{\"retentionDays\":240,\"expectedRevision\":$revision}" "http://127.0.0.1:5017/api/retention/policies/$category"
+done
+curl -s -X POST -H "Authorization: Bearer $token" http://127.0.0.1:5017/api/retention/runs
+docker exec -i flowbit-load-pg psql -U flowbit -d flowbit_load < Flowbit/tools/LifecycleLoadTest/sql/retention-progress.sql
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --users 8 --duration 1800 --database "$db"
+```
+
+A first period on months of history leaves hours of work: retention reads at
+most `RetentionBatchSize` rows a batch and waits at least a second between
+batches. Each run gives every category a turn of 30 seconds of database work and
+starts the next run at once while a category has more to do.
+
 ## Large broadcasts
 
 Start PostgreSQL with `-c shared_preload_libraries=pg_stat_statements` after the

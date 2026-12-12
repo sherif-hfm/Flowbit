@@ -5,6 +5,7 @@ using System.Diagnostics.Metrics;
 using Flowbit.Service.Abstractions;
 using Flowbit.Shared.Dtos;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using DatabaseSchemaGate = FlowbitWorker::Flowbit.Worker.DatabaseSchemaGate;
@@ -252,6 +253,82 @@ public sealed class RetentionWorkerTests
             RetentionCategories.ResolvedIncidents], observedCategories);
     }
 
+    [Fact]
+    public async Task ActiveWorkWaitsThreeTimesTheBatchWorkWhenThatIsLongerThanTheDelay()
+    {
+        var repository = new StubRepository(
+            new RetentionTickResult(true, true, false, 5) { WorkMilliseconds = 2_000 },
+            new RetentionTickResult(true, true, false, 5) { WorkMilliseconds = 100 },
+            new RetentionTickResult(true, false, true, Message: "busy") { WorkMilliseconds = 4_000 },
+            new RetentionTickResult(false, false, false) { WorkMilliseconds = 4_000 });
+        var clock = new ControlledTimeProvider();
+        await using var services = new ServiceCollection()
+            .AddSingleton<IRetentionRepository>(repository)
+            .BuildServiceProvider();
+        using var telemetry = new WorkerTelemetry();
+        using var worker = NewWorker(services, new WorkerOptions(), clock, telemetry);
+
+        await worker.StartAsync(CancellationToken.None);
+        var slowBatch = await clock.NextAsync();
+        Assert.Equal(TimeSpan.FromSeconds(6), slowBatch.DueTime);
+        slowBatch.Fire();
+        var quickBatch = await clock.NextAsync();
+        Assert.Equal(TimeSpan.FromSeconds(1), quickBatch.DueTime);
+        quickBatch.Fire();
+        // Paused and idle ticks keep the idle delay, whatever their work took.
+        var paused = await clock.NextAsync();
+        Assert.Equal(TimeSpan.FromSeconds(5), paused.DueTime);
+        paused.Fire();
+        var idle = await clock.NextAsync();
+        Assert.Equal(TimeSpan.FromSeconds(5), idle.DueTime);
+        await worker.StopAsync(CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(RetentionCategories.CompletedJobs, true)]
+    [InlineData(RetentionCategories.WorkflowHistory, false)]
+    [InlineData(RetentionCategories.SharedVariableHistory, false)]
+    public async Task StartupSaysHistoryIsKeptForeverOnlyWhileAllFiveHistoryCategoriesKeepForever(
+        string? categoryWithPeriod, bool expected)
+    {
+        var repository = new StubRepository(new RetentionTickResult(false, false, false), new RetentionTickResult(false, false, false));
+        repository.Status = repository.Status with
+        {
+            Policies = repository.Status.Policies.Select(policy => policy.Category == categoryWithPeriod
+                ? policy with { RetentionDays = 30 } : policy).ToArray()
+        };
+        var clock = new ControlledTimeProvider();
+        await using var services = new ServiceCollection()
+            .AddSingleton<IRetentionRepository>(repository)
+            .BuildServiceProvider();
+        using var telemetry = new WorkerTelemetry();
+        var logger = new ListLogger();
+        using var worker = new RetentionCleanupService(services.GetRequiredService<IServiceScopeFactory>(),
+            new WorkerOptions(), clock, telemetry, logger);
+
+        await worker.StartAsync(CancellationToken.None);
+        (await clock.NextAsync()).Fire();
+        _ = await clock.NextAsync();
+        await worker.StopAsync(CancellationToken.None);
+
+        var notices = logger.Messages.Count(message => message.Contains("kept forever", StringComparison.Ordinal));
+        Assert.Equal(expected ? 1 : 0, notices);
+        Assert.Equal(1, repository.StatusCalls);
+    }
+
+    private sealed class ListLogger : ILogger<RetentionCleanupService>
+    {
+        public List<string> Messages { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            lock (Messages) Messages.Add(formatter(state, exception));
+        }
+    }
+
     private static RetentionCleanupService NewWorker(
         ServiceProvider services,
         WorkerOptions options,
@@ -289,7 +366,16 @@ public sealed class RetentionWorkerTests
             return Task.FromResult(results[returnedResults++]);
         }
 
-        public Task<RetentionStatusDto> GetAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+        public RetentionStatusDto Status { get; set; } = new(
+            RetentionCategories.All.Select(category => new RetentionPolicyDto(category, null, 1, DateTimeOffset.UnixEpoch, null, true)).ToArray(),
+            null, null, null, null);
+        public int StatusCalls { get; private set; }
+
+        public Task<RetentionStatusDto> GetAsync(CancellationToken cancellationToken)
+        {
+            StatusCalls++;
+            return Task.FromResult(Status);
+        }
         public Task<RetentionPolicyDto> UpdatePolicyAsync(string category, UpdateRetentionPolicyRequest request, string actor, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<RetentionPreviewDto> PreviewAsync(PreviewRetentionRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<RetentionRunDto> RequestRunAsync(string actor, CancellationToken cancellationToken) => throw new NotSupportedException();

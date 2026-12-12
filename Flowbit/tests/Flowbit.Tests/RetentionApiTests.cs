@@ -53,6 +53,17 @@ public sealed class RetentionApiTests
     }
 
     [Fact]
+    public async Task StatusCarriesEachHistoryCategorysPosition()
+    {
+        await using var host = await TestHost.CreateAsync();
+        using var response = await host.SendAsync("GET", "/api/retention");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var body = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var policy = body.RootElement.GetProperty("policies")[0];
+        Assert.Equal(host.Repository.ProcessedThrough, policy.GetProperty("processedThrough").GetDateTimeOffset());
+    }
+
+    [Fact]
     public async Task PolicyAndDraftPreviewPreserveTypedInputsAndOnlySavingMutatesThePolicy()
     {
         await using var host = await TestHost.CreateAsync();
@@ -177,11 +188,13 @@ public sealed class RetentionApiTests
         public RetentionRunDto Run { get; } = new(Guid.NewGuid(), "queued", DateTimeOffset.UtcNow,
             "retention-admin", null, null, null, []);
 
+        public DateTimeOffset ProcessedThrough { get; } = DateTimeOffset.Parse("2026-04-15T10:20:30.123456Z");
+
         public Task<RetentionStatusDto> GetAsync(CancellationToken cancellationToken)
         {
             Calls++;
             return Task.FromResult(new RetentionStatusDto(
-                [new(RetentionCategories.WorkflowHistory, null, 3, observedAt, null, true)],
+                [new(RetentionCategories.WorkflowHistory, null, 3, observedAt, null, true, ProcessedThrough)],
                 null, null, observedAt.AddHours(1), observedAt));
         }
 

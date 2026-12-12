@@ -16,7 +16,7 @@ using Xunit;
 namespace Flowbit.Tests;
 
 [Collection(PostgresApiCollection.Name)]
-public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
+public sealed partial class RetentionRepositoryTests(PostgresApiFixture fixture)
 {
     [Fact]
     public async Task OperationalDefaultsInitializeOnceAndCannotOverwriteSavedKeepForever()
@@ -338,39 +338,28 @@ public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
             }
         }
         await scope.PolicyAsync(RetentionCategories.NodeActivity, 30);
-        await scope.RunAsync(batchSize: 1);
-        await using (var db = fixture.CreateDbContext())
-        {
-            Assert.False(await db.NodeExecutions.AnyAsync(row => row.InstanceId == instances[0]));
-            Assert.Single(await db.NodeExecutions.Where(row => row.InstanceId == instances[1]).ToArrayAsync());
-            Assert.Single(await db.NodeExecutions.Where(row => row.InstanceId == instances[2]).ToArrayAsync());
-            var deleted = await db.WorkflowInstances.SingleAsync(row => row.Id == instances[0]);
-            Assert.Equal(scope.Now, deleted.NodeActivityPrunedAt);
-            Assert.Equal(scope.Now, deleted.HistoryPrunedAt);
-            Assert.Equal(scope.Now, deleted.UpdatedAt);
-            Assert.True(deleted.NodeActivityFromCreation);
-            Assert.All(await db.WorkflowInstances.Where(row => row.Id == instances[1] || row.Id == instances[2]).ToArrayAsync(), row =>
-            {
-                Assert.Null(row.NodeActivityPrunedAt);
-                Assert.Null(row.HistoryPrunedAt);
-                Assert.Equal(old, row.UpdatedAt);
-            });
-            // A newly eligible retained row is removed in a later run; first deletion time is immutable.
-            var token = await db.ExecutionTokens.SingleAsync(row => row.InstanceId == instances[0]);
-            db.NodeExecutions.Add(new NodeExecutionEntity
-            {
-                InstanceId = instances[0], WorkflowDefinitionId = definition.Id, ExecutionTokenId = token.Id,
-                NodeId = 1, NodeName = "Visit", NodeType = "task", Status = "completed", CompletionReason = "normal",
-                CreatedAt = old, StartedAt = old, UpdatedAt = old, CompletedAt = old
-            });
-            await db.SaveChangesAsync();
-        }
+        // The first instance's two visits go in two batches an hour apart: the first deletion
+        // time stays, and the instance's revision moves with each batch.
+        await scope.Repository.RequestRunAsync("retention-test", default);
+        var first = await scope.TickAsync(batchSize: 1);
+        Assert.Equal(1, first.DeletedRows);
         scope.AdvanceTime(TimeSpan.FromHours(1));
-        await scope.RunAsync();
+        await scope.RunAsync(batchSize: 1);
         await using var verify = fixture.CreateDbContext();
-        var final = await verify.WorkflowInstances.SingleAsync(row => row.Id == instances[0]);
-        Assert.Equal(scope.Now, final.NodeActivityPrunedAt);
-        Assert.Equal(scope.Now.AddHours(1), final.UpdatedAt);
+        Assert.False(await verify.NodeExecutions.AnyAsync(row => row.InstanceId == instances[0]));
+        Assert.Single(await verify.NodeExecutions.Where(row => row.InstanceId == instances[1]).ToArrayAsync());
+        Assert.Single(await verify.NodeExecutions.Where(row => row.InstanceId == instances[2]).ToArrayAsync());
+        var deleted = await verify.WorkflowInstances.SingleAsync(row => row.Id == instances[0]);
+        Assert.Equal(scope.Now, deleted.NodeActivityPrunedAt);
+        Assert.Equal(scope.Now, deleted.HistoryPrunedAt);
+        Assert.Equal(scope.Now.AddHours(1), deleted.UpdatedAt);
+        Assert.True(deleted.NodeActivityFromCreation);
+        Assert.All(await verify.WorkflowInstances.Where(row => row.Id == instances[1] || row.Id == instances[2]).ToArrayAsync(), row =>
+        {
+            Assert.Null(row.NodeActivityPrunedAt);
+            Assert.Null(row.HistoryPrunedAt);
+            Assert.Equal(old, row.UpdatedAt);
+        });
     }
 
     [Fact]
@@ -455,7 +444,7 @@ public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
     }
 
     [Fact]
-    public async Task ProtectedRowsCannotStarveLaterHistoryAcrossBoundedRuns()
+    public async Task ProtectedRowsCannotStarveLaterHistoryAcrossTurns()
     {
         await using var scope = await Scope.CreateAsync(fixture);
         var (definition, instances) = await scope.WorkflowAsync("completed");
@@ -471,12 +460,23 @@ public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
             await db.SaveChangesAsync();
         }
         await scope.PolicyAsync(RetentionCategories.WorkflowHistory, 30);
-        await scope.RunAsync(batchSize: 1);
-        Assert.Equal("budgetReached", (await scope.Repository.GetAsync(default)).LastRun!.Status);
-        await scope.RunAsync(batchSize: 1);
+        await scope.RunAsync(batchSize: 1, maxCategoryBatches: 20);
+        var first = await scope.Repository.GetAsync(default);
+        Assert.Equal("budgetReached", first.LastRun!.Status);
+        Assert.Equal("This category used its turn. The next run continues at once.",
+            first.LastRun.Categories.Single(c => c.Category == RetentionCategories.WorkflowHistory).Message);
+        // A run that ends at its turn makes the next one due at once.
+        Assert.Equal(scope.Now, first.NextScheduledAt);
+        // The position waits before the instance, with the row the turn reached.
+        var position = (await scope.PositionsAsync())["instance_history"];
+        Assert.Equal(instances[0], position.GetProperty("partialInstanceId").GetInt64());
+        Assert.True(position.GetProperty("partialRowId").GetInt64() < last);
+        await scope.RunAsync(batchSize: 1, maxCategoryBatches: 20);
+        Assert.Equal("succeeded", (await scope.Repository.GetAsync(default)).LastRun!.Status);
         await using var verify = fixture.CreateDbContext();
         Assert.False(await verify.InstanceHistory.AnyAsync(h => h.Id == last));
         Assert.Equal(23, await verify.InstanceHistory.CountAsync(h => h.InstanceId == instances[0]));
+        Assert.Equal(scope.Now.AddHours(1), (await scope.Repository.GetAsync(default)).NextScheduledAt);
     }
 
     /// <summary>
@@ -542,7 +542,7 @@ public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
     }
 
     [Fact]
-    public async Task BudgetContinuationKeepsOriginalCutoffSoNewlyAgedHistoryCannotStarveLaterTables()
+    public async Task TablesTakeTurnsAndEachRunTakesItsOwnCutoff()
     {
         await using var scope = await Scope.CreateAsync(fixture);
         var (definition, instances) = await scope.WorkflowAsync("completed", "completed");
@@ -559,28 +559,33 @@ public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
             await db.SaveChangesAsync();
         }
         await scope.PolicyAsync(RetentionCategories.WorkflowHistory, 30);
-        await scope.RunAsync(batchSize: 1);
+        await scope.RunAsync(batchSize: 1, maxCategoryBatches: 4);
         var first = (await scope.Repository.GetAsync(default)).LastRun!;
         Assert.Equal("budgetReached", first.Status);
-        var originalCutoff = first.Categories.Single(c => c.Category == RetentionCategories.WorkflowHistory).Cutoff;
+        var firstCutoff = first.Categories.Single(c => c.Category == RetentionCategories.WorkflowHistory).Cutoff;
+        await using (var verify = fixture.CreateDbContext())
+        {
+            // Flow occurrences had their turn while history still had a backlog.
+            Assert.False(await verify.SequenceFlowOccurrences.AnyAsync(h => h.InstanceId == instances[0]));
+            Assert.InRange(await verify.InstanceHistory.CountAsync(h => h.InstanceId == instances[0]), 1, 22);
+            Assert.Equal(25, await verify.InstanceHistory.CountAsync(h => h.InstanceId == instances[1]));
+        }
 
+        // The next run takes a fresh cutoff, so the instance that became old enough meanwhile goes too.
         scope.AdvanceTime(TimeSpan.FromDays(2));
         await scope.RunAsync(batchSize: 1);
         var continued = (await scope.Repository.GetAsync(default)).LastRun!;
         Assert.Equal("succeeded", continued.Status);
-        Assert.Equal(originalCutoff, continued.Categories.Single(c => c.Category == RetentionCategories.WorkflowHistory).Cutoff);
-        await using (var verify = fixture.CreateDbContext())
-        {
-            Assert.False(await verify.InstanceHistory.AnyAsync(h => h.InstanceId == instances[0]));
-            Assert.False(await verify.SequenceFlowOccurrences.AnyAsync(h => h.InstanceId == instances[0]));
-            Assert.Equal(25, await verify.InstanceHistory.CountAsync(h => h.InstanceId == instances[1]));
-        }
-
-        // Once that scan finishes, the next scan gets a fresh cutoff and can
-        // collect rows that became old enough while the previous scan ran.
-        await scope.RunAsync();
+        Assert.Equal(firstCutoff!.Value.AddDays(2),
+            continued.Categories.Single(c => c.Category == RetentionCategories.WorkflowHistory).Cutoff);
         await using var final = fixture.CreateDbContext();
+        Assert.False(await final.InstanceHistory.AnyAsync(h => h.InstanceId == instances[0]));
         Assert.False(await final.InstanceHistory.AnyAsync(h => h.InstanceId == instances[1]));
+        // Both tables' positions passed the newer instance, and no position lies after the cutoff.
+        var processed = (await scope.Repository.GetAsync(default)).Policies
+            .Single(p => p.Category == RetentionCategories.WorkflowHistory).ProcessedThrough;
+        Assert.NotNull(processed);
+        Assert.InRange(processed.Value, scope.Now.AddDays(-29), scope.Now.AddDays(-28));
     }
 
     [Fact]
@@ -601,7 +606,7 @@ public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
 
         var originalIds = await AddSnapshotsAsync(23);
         await scope.PolicyAsync(RetentionCategories.CompletedJobs, 30);
-        await scope.RunAsync(batchSize: 1);
+        await scope.RunAsync(batchSize: 1, maxCategoryBatches: 20);
         Assert.Equal("budgetReached", (await scope.Repository.GetAsync(default)).LastRun!.Status);
         var newlyCreatedIds = await AddSnapshotsAsync(25);
         await scope.RunAsync();
@@ -636,25 +641,44 @@ public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
 
         public void AdvanceTime(TimeSpan elapsed) => _clock.Advance(elapsed);
 
+        /// <summary>The saved scan positions, by table; empty before the first scan.</summary>
+        public async Task<Dictionary<string, JsonElement>> PositionsAsync()
+        {
+            await using var db = fixture.CreateDbContext();
+            var json = await db.RetentionCoordinators.Select(row => row.ScanPositionsJson).SingleAsync();
+            return json is null ? [] : JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!;
+        }
+
+        public async Task<long[]> QueuedAsync(string table)
+        {
+            await using var db = fixture.CreateDbContext();
+            return await db.RetentionRevisits.Where(row => row.TableName == table)
+                .OrderBy(row => row.InstanceId).Select(row => row.InstanceId).ToArrayAsync();
+        }
+
         public async Task PolicyAsync(string category, int? days)
         {
             var policy = (await Repository.GetAsync(default)).Policies.Single(p => p.Category == category);
             await Repository.UpdatePolicyAsync(category, new(days, policy.Revision), "retention-test", default);
         }
 
-        public async Task<List<RetentionTickResult>> RunAsync(int batchSize = 250)
+        public async Task<List<RetentionTickResult>> RunAsync(int batchSize = 250, int? maxCategoryBatches = null)
         {
             await Repository.RequestRunAsync("retention-test", default);
             var ticks = new List<RetentionTickResult>();
             for (var index = 0; index < 300; index++)
             {
-                var tick = await Repository.ProcessBatchAsync(new() { WorkerId = WorkerId, BatchSize = batchSize,
-                    MaxRunnableJobs = int.MaxValue, MaxQueueLagSeconds = int.MaxValue }, default);
+                var tick = await TickAsync(batchSize, maxCategoryBatches);
                 ticks.Add(tick);
                 if (!tick.HasActiveRun) return ticks;
             }
             throw new InvalidOperationException("Retention run did not finish within its bounded test budget.");
         }
+
+        public Task<RetentionTickResult> TickAsync(int batchSize = 250, int? maxCategoryBatches = null) =>
+            Repository.ProcessBatchAsync(new() { WorkerId = WorkerId, BatchSize = batchSize,
+                MaxRunnableJobs = int.MaxValue, MaxQueueLagSeconds = int.MaxValue,
+                MaxCategoryBatches = maxCategoryBatches }, default);
 
         public async Task<(WorkflowDefinitionEntity Definition, long[] Instances)> WorkflowAsync(params string[] statuses)
         {
@@ -676,7 +700,9 @@ public sealed class RetentionRepositoryTests(PostgresApiFixture fixture)
                 .SetProperty(p => p.IsInitialized, true).SetProperty(p => p.Revision, p => p.Revision + 1));
             await db.RetentionCoordinators.ExecuteUpdateAsync(set => set.SetProperty(p => p.CurrentRunJson, (string?)null)
                 .SetProperty(p => p.LastRunJson, (string?)null).SetProperty(p => p.LeaseOwner, (string?)null)
-                .SetProperty(p => p.LeaseExpiresAt, (DateTimeOffset?)null).SetProperty(p => p.NextScheduledAt, Now.AddDays(1)));
+                .SetProperty(p => p.LeaseExpiresAt, (DateTimeOffset?)null).SetProperty(p => p.NextScheduledAt, Now.AddDays(1))
+                .SetProperty(p => p.ScanPositionsJson, (string?)null));
+            await db.RetentionRevisits.ExecuteDeleteAsync();
         }
 
         public async ValueTask DisposeAsync()

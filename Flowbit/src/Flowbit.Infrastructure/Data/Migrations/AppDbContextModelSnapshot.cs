@@ -2414,6 +2414,9 @@ namespace Flowbit.Infrastructure.Data.Migrations
                     b.Property<DateTimeOffset>("NextScheduledAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("ScanPositionsJson")
+                        .HasColumnType("jsonb");
+
                     b.Property<DateTimeOffset?>("WorkerLastSeenAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -2455,6 +2458,20 @@ namespace Flowbit.Infrastructure.Data.Migrations
 
                             t.HasCheckConstraint("CK_retention_policies_revision", "\"Revision\" > 0");
                         });
+                });
+
+            modelBuilder.Entity("Flowbit.Infrastructure.Entities.RetentionRevisitEntity", b =>
+                {
+                    b.Property<string>("TableName")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<long>("InstanceId")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("TableName", "InstanceId");
+
+                    b.ToTable("retention_revisits", "flowbit");
                 });
 
             modelBuilder.Entity("Flowbit.Infrastructure.Entities.SequenceFlowOccurrenceEntity", b =>
@@ -4075,6 +4092,8 @@ namespace Flowbit.Infrastructure.Data.Migrations
                         .HasFilter("\"Status\" = 'active' AND \"Assignee\" IS NULL AND cardinality(\"Roles\") = 0");
 
                     b.ToTable("user_tasks", "flowbit");
+
+                    b.HasAnnotation("Npgsql:StorageParameter:autovacuum_vacuum_scale_factor", 0.01);
                 });
 
             modelBuilder.Entity("Flowbit.Infrastructure.Entities.UserTaskRolePolicyEntity", b =>

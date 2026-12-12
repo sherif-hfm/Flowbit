@@ -7347,7 +7347,7 @@ Content-Type: application/json
 
 ## Retention
 
-Settings administrator permission is required; mutations additionally require a nonblank actor. Categories are `workflowHistory`, `variableHistory`, `nodeActivity`, `administrativeAudits`, `sharedVariableHistory`, `completedJobs`, `resolvedIncidents`, `webhookDeliveries`, `lifecycleEvents`, and `signalBroadcasts`. `retentionDays:null` means keep forever. `signalBroadcasts` ages a finished [signal broadcast](#signals) from its completion and removes it with its payload, deliveries, and job links; a broadcast that is still delivering or has a pending delivery stays protected. `webhookDeliveries` ages from settlement and removes succeeded or discarded deliveries with their attempts; pending, retrying, leased, and failed deliveries stay protected. `lifecycleEvents` ages from the event time and removes only fanned-out events that no delivery references. Neither touches workflow history or reactivation eligibility. Updates use `expectedRevision`. Preview evaluates a proposed period without saving or deleting; it may be a bounded lower estimate (`isLowerBound`). `/runs` queues or joins a cleanup run using saved policies and returns `202 Location: /api/retention`. The Worker applies bounded deletion and load protection. Pruning instance-owned history permanently prevents reactivation; retained current state and protected audit references are not an instruction to purge an entire workflow.
+Settings administrator permission is required; mutations additionally require a nonblank actor. Categories are `workflowHistory`, `variableHistory`, `nodeActivity`, `administrativeAudits`, `sharedVariableHistory`, `completedJobs`, `resolvedIncidents`, `webhookDeliveries`, `lifecycleEvents`, and `signalBroadcasts`. `retentionDays:null` means keep forever. `signalBroadcasts` ages a finished [signal broadcast](#signals) from its completion and removes it with its payload, deliveries, and job links; a broadcast that is still delivering or has a pending delivery stays protected. `webhookDeliveries` ages from settlement and removes succeeded or discarded deliveries with their attempts; pending, retrying, leased, and failed deliveries stay protected. `lifecycleEvents` ages from the event time and removes only fanned-out events that no delivery references. Neither touches workflow history or reactivation eligibility. Updates use `expectedRevision`. Each instance history policy (`workflowHistory`, `variableHistory`, `nodeActivity`, `administrativeAudits`) carries `processedThrough`: the finish time up to which retention has dealt with finished instances, scanning them in finish order from a saved position; null before its first scan and for the other categories. Preview evaluates a proposed period without saving or deleting, counting what the next runs would meet: for the instance tables, rows of finished instances after the position, so rows that earlier runs left because they are protected are not counted. It samples at most 10,000 rows a table and answers within 3 seconds; reaching either limit, or a lock held too long, returns the counts so far with `isLowerBound: true`, never an error. `/runs` queues or joins a cleanup run using saved policies and returns `202 Location: /api/retention`. The Worker applies bounded deletion and load protection; a run that ends with a category at its turn (`budgetReached`) makes the next run due at once. Pruning instance-owned history permanently prevents reactivation; retained current state and protected audit references are not an instruction to purge an entire workflow.
 
 ### GET /api/retention
 
@@ -7375,7 +7375,17 @@ HTTP/1.1 200 OK
 Content-Type: application/json
 
 {
-  "policies": [],
+  "policies": [
+    {
+      "category": "workflowHistory",
+      "retentionDays": 240,
+      "revision": 4,
+      "updatedAt": "2026-09-01T08:00:00Z",
+      "updatedBy": "admin@example.com",
+      "isInitialized": true,
+      "processedThrough": "2026-01-12T16:41:07.215Z"
+    }
+  ],
   "currentRun": null,
   "lastRun": null,
   "nextScheduledAt": null,
@@ -11232,6 +11242,7 @@ Request payload for atomically reactivating a completed or cancelled workflow in
 | `updatedAt` | string (date-time) | Yes | Server last-change timestamp; preserve exact precision for optimistic commands. |
 | `updatedBy` | null or string | Yes | — |
 | `isInitialized` | boolean | Yes | False means the operational retention default has not yet been initialized by the Worker. |
+| `processedThrough` | null or string (date-time) | Yes | For the four instance history categories, the finish time up to which retention has dealt with finished instances: history of instances finished before it is removed, except what stays protected. Null before the category's first scan, and for the other categories. |
 
 </details>
 
@@ -11245,7 +11256,7 @@ Request payload for atomically reactivating a completed or cancelled workflow in
 | `category` | string | Yes | — |
 | `cutoff` | null or string (date-time) | Yes | — |
 | `tables` | array of [RetentionTablePreviewDto](#schema-retentiontablepreviewdto) | Yes | — |
-| `isLowerBound` | boolean | Yes | — |
+| `isLowerBound` | boolean | Yes | True when a table's sample reached 10,000 rows or the preview reached its 3-second limit; the counts are then at least those shown. A table the preview stopped in keeps the rows it had counted, and a table it did not reach shows 0. |
 | `observedAt` | string (date-time) | Yes | — |
 
 </details>

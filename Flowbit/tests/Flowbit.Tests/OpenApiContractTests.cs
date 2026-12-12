@@ -206,6 +206,20 @@ public sealed class OpenApiContractTests
     }
 
     [Fact]
+    public async Task RetentionPositionIsDocumented()
+    {
+        await using var factory = new WorkflowInstanceDetailEndpointTests.DetailApiFactory();
+        await using var scope = factory.Services.CreateAsyncScope();
+        var provider = scope.ServiceProvider.GetRequiredKeyedService<IOpenApiDocumentProvider>("v1");
+        var document = await provider.GetOpenApiDocumentAsync();
+
+        var processedThrough = document.Components!.Schemas!["RetentionPolicyDto"].Properties!["processedThrough"];
+        Assert.Contains("finish time", processedThrough.Description, StringComparison.Ordinal);
+        Assert.True(processedThrough.Type!.Value.HasFlag(Microsoft.OpenApi.JsonSchemaType.Null),
+            "A category without a position has a null processedThrough.");
+    }
+
+    [Fact]
     public async Task SignalExpiryMembersAreDocumented()
     {
         await using var factory = new WorkflowInstanceDetailEndpointTests.DetailApiFactory();
