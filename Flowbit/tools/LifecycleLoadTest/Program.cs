@@ -199,6 +199,9 @@ catch (Exception ex) when (ex is NpgsqlException or ArgumentException)
 using var stopSampling = new CancellationTokenSource();
 var sampler = options.Database is { } sampled ? new ActivitySampler(sampled) : null;
 var sampling = sampler?.RunAsync(stopSampling.Token) ?? Task.CompletedTask;
+var queueSampler = options.Database is { } queueSampled ? new QueueSampler(queueSampled) : null;
+var queueSampling = queueSampler?.RunAsync(stopSampling.Token) ?? Task.CompletedTask;
+var roundsBefore = options.WorkerMetrics is { } roundUrls ? await WorkerRounds.ReadAsync(http, roundUrls) : null;
 stub?.ResetHookClock();
 
 var deadline = options.DurationSeconds > 0 ? DateTime.UtcNow.AddSeconds(options.DurationSeconds) : DateTime.MaxValue;
@@ -241,6 +244,8 @@ stopReporting.Cancel();
 await reporter;
 stopSampling.Cancel();
 await sampling;
+await queueSampling;
+var roundsAfter = options.WorkerMetrics is { } roundUrlsAfter ? await WorkerRounds.ReadAsync(http, roundUrlsAfter) : null;
 
 var after = options.Database is { } connection ? await DatabaseSnapshot.ReadAsync(connection) : null;
 var jobs = options.Database is { } jobConnection && before is not null ? await JobSummary.ReadAsync(jobConnection, before.Now) : null;
@@ -1594,6 +1599,13 @@ void PrintSummary()
             $"idle in a transaction avg {sampler.Average(1):F1}, max {sampler.Max(1)}; running a statement avg {sampler.Average(2):F1}, max {sampler.Max(2)}; " +
             $"connected avg {sampler.Average(3):F0}, max {sampler.Max(3)}");
 
+    if (queueSampler is { Samples: > 0 })
+        foreach (var line in queueSampler.Report(options.WorkerSlots, options.DurationSeconds))
+            Console.WriteLine("  " + line);
+    if (roundsBefore is not null && roundsAfter is not null)
+        foreach (var line in WorkerRounds.Report(roundsBefore, roundsAfter, elapsed.Elapsed.TotalSeconds))
+            Console.WriteLine("  " + line);
+
     if (options.ApiBases.Length > 1)
         for (var i = 0; i < options.ApiBases.Length; i++)
         {
@@ -2416,6 +2428,142 @@ sealed class ActivitySampler(string connectionString)
     }
 }
 
+/// <summary>
+/// Samples the Worker's job queue once a second: the due and the running jobs of each queue class.
+/// The share jobs of split signal broadcasts are left out, as in the Worker's own queue statistics.
+/// A Worker that leaves slots empty while jobs are due is slow to lease, not short of slots.
+/// </summary>
+sealed class QueueSampler(string connectionString)
+{
+    // Due control, due activity, running control, running activity.
+    private readonly List<int[]> _samples = [];
+
+    public int Samples => _samples.Count;
+
+    public async Task RunAsync(CancellationToken stop)
+    {
+        try
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(stop);
+            await using var command = new NpgsqlCommand(
+                """
+                SELECT count(*) FILTER (WHERE j."Status" IN ('queued', 'retry') AND j."DueAt" <= n.t AND j."QueueClass" = 'control')::int,
+                       count(*) FILTER (WHERE j."Status" IN ('queued', 'retry') AND j."DueAt" <= n.t AND j."QueueClass" = 'activity')::int,
+                       count(*) FILTER (WHERE j."Status" IN ('running', 'resultReady') AND j."QueueClass" = 'control')::int,
+                       count(*) FILTER (WHERE j."Status" IN ('running', 'resultReady') AND j."QueueClass" = 'activity')::int
+                FROM (SELECT clock_timestamp() AS t) AS n
+                LEFT JOIN flowbit.workflow_jobs AS j
+                       ON j."Status" IN ('queued', 'retry', 'running', 'resultReady')
+                      AND (j."Kind" <> 'signalBroadcastDeliver' OR j."Phase" <> 'deliverShare')
+                """, connection);
+            while (!stop.IsCancellationRequested)
+            {
+                await using (var reader = await command.ExecuteReaderAsync(stop))
+                {
+                    await reader.ReadAsync(stop);
+                    _samples.Add([reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3)]);
+                }
+
+                await Task.Delay(1000, stop);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (NpgsqlException ex)
+        {
+            Console.Error.WriteLine("Queue sampling stopped: " + ex.Message);
+        }
+    }
+
+    /// <summary>The whole run, and, when new work stopped after a time, the samples up to then.</summary>
+    public IEnumerable<string> Report(int slots, int durationSeconds)
+    {
+        yield return Describe($"Worker queue sampled each second over {_samples.Count:N0} s", _samples, slots);
+        if (durationSeconds > 0 && durationSeconds < _samples.Count)
+            yield return Describe($"The same while new work started, {durationSeconds:N0} s", _samples.Take(durationSeconds).ToList(), slots);
+    }
+
+    private static string Describe(string title, List<int[]> samples, int slots)
+    {
+        var activityDue = samples.Where(s => s[1] > 0).ToList();
+        string Share(int part, int whole) => whole == 0 ? "-" : (100.0 * part / whole).ToString("F0", CultureInfo.InvariantCulture) + "%";
+        return $"{title}: due control avg {samples.Average(s => s[0]):F1}, max {samples.Max(s => s[0]):N0}; " +
+            $"due activity avg {samples.Average(s => s[1]):F1}, max {samples.Max(s => s[1]):N0}; " +
+            $"running control avg {samples.Average(s => s[2]):F2}, activity avg {samples.Average(s => s[3]):F2}, " +
+            $"both avg {samples.Average(s => s[2] + s[3]):F2} of {slots} slots; " +
+            $"every slot running in {Share(samples.Count(s => s[2] + s[3] >= slots), samples.Count)} of the samples; " +
+            $"an activity job due in {Share(activityDue.Count, samples.Count)}, and none running in {Share(activityDue.Count(s => s[3] == 0), activityDue.Count)} of those";
+    }
+}
+
+/// <summary>
+/// The Workers' lease rounds over a run, from their /metrics before and after it: how many rounds
+/// ran, how long a round took, how many jobs a round leased, and how long jobs of each queue class
+/// waited. Counters of several Workers are added up.
+/// </summary>
+sealed record WorkerRounds(Dictionary<string, double> Values)
+{
+    private static readonly string[] Names =
+    [
+        "flowbit_worker_acquisition_duration_seconds_count", "flowbit_worker_acquisition_duration_seconds_sum",
+        "flowbit_worker_acquisition_empty_total", "flowbit_worker_jobs_acquired_total",
+        "flowbit_worker_processing_duration_seconds_count", "flowbit_worker_processing_duration_seconds_sum",
+        "flowbit_worker_control_queue_lag_seconds_count", "flowbit_worker_control_queue_lag_seconds_sum",
+        "flowbit_worker_activity_queue_lag_seconds_count", "flowbit_worker_activity_queue_lag_seconds_sum"
+    ];
+
+    public static async Task<WorkerRounds?> ReadAsync(HttpClient http, string[] urls)
+    {
+        var values = Names.ToDictionary(name => name, _ => 0.0);
+        try
+        {
+            foreach (var url in urls)
+            {
+                var text = await http.GetStringAsync(url.EndsWith("/metrics", StringComparison.Ordinal) ? url : url.TrimEnd('/') + "/metrics");
+                foreach (var line in text.Split('\n'))
+                {
+                    var space = line.IndexOf(' ');
+                    if (space > 0 && values.ContainsKey(line[..space]))
+                        values[line[..space]] += double.Parse(line[(space + 1)..].Trim(), CultureInfo.InvariantCulture);
+                }
+            }
+        }
+        catch (HttpRequestException ex)
+        {
+            Console.Error.WriteLine("--worker-metrics: " + ex.Message);
+            return null;
+        }
+
+        return new WorkerRounds(values);
+    }
+
+    public static IEnumerable<string> Report(WorkerRounds before, WorkerRounds after, double seconds)
+    {
+        double Delta(string name) => after.Values[name] - before.Values[name];
+        var rounds = Delta("flowbit_worker_acquisition_duration_seconds_count");
+        var inRounds = Delta("flowbit_worker_acquisition_duration_seconds_sum");
+        var leased = Delta("flowbit_worker_jobs_acquired_total");
+        var processed = Delta("flowbit_worker_processing_duration_seconds_count");
+        if (rounds <= 0 || seconds <= 0)
+            yield break;
+        yield return $"Worker lease rounds: {rounds:N0} ({rounds / seconds:F1}/s), {inRounds / rounds * 1000:F1} ms each on average, " +
+            $"{100 * inRounds / seconds:F0}% of the run inside a round; {leased:N0} jobs leased ({leased / seconds:F1}/s, {leased / rounds:F2} a round); " +
+            $"{Delta("flowbit_worker_acquisition_empty_total"):N0} rounds leased nothing";
+        if (processed > 0)
+            yield return $"Worker jobs: ran {Delta("flowbit_worker_processing_duration_seconds_sum") / processed * 1000:F0} ms on average, " +
+                $"{Delta("flowbit_worker_processing_duration_seconds_sum") / seconds:F2} slots busy on average; " +
+                $"began after due on average: control {Mean("control")}, activity {Mean("activity")}";
+
+        string Mean(string queue)
+        {
+            var count = Delta($"flowbit_worker_{queue}_queue_lag_seconds_count");
+            return count <= 0 ? "-" : (Delta($"flowbit_worker_{queue}_queue_lag_seconds_sum") / count).ToString("F2", CultureInfo.InvariantCulture) + " s";
+        }
+    }
+}
+
 /// <summary>Worker jobs that finished since a time, grouped by kind, queue, and final status.</summary>
 sealed record JobSummary(string Kind, string Queue, string Status, long Count, double? StartP50, double? StartP95, double? StartMax, double? RunP50)
 {
@@ -2482,6 +2630,7 @@ sealed record Options(
     int? WebhookConcurrency = null,
     bool WebhookBacklog = false,
     string[]? WorkerMetrics = null,
+    int WorkerSlots = 8,
     int MiCommit = 0,
     int[]? MiSubscriptions = null,
     int MiRepeats = 10,
@@ -2551,6 +2700,7 @@ sealed record Options(
                 },
                 "--webhook-backlog" => options with { WebhookBacklog = true },
                 "--worker-metrics" => options with { WorkerMetrics = List(args[++i], "--worker-metrics") },
+                "--worker-slots" => options with { WorkerSlots = Number(args[++i], "--worker-slots", 1) },
                 "--mi-commit" => options with { MiCommit = Math.Min(1000, Number(args[++i], "--mi-commit", 1)) },
                 "--mi-subscriptions" => options with
                 {
@@ -2718,7 +2868,10 @@ sealed record Options(
           --webhook-backlog      Build the backlog first: run the cases against a Worker whose delivery is off,
                                  wait until fanout has created every delivery, then wait while the Worker is
                                  restarted with delivery on, and report the delivery window alone; needs --database
-          --worker-metrics <url[,url]> Worker /metrics addresses to read once a second while deliveries arrive
+          --worker-metrics <url[,url]> Worker /metrics addresses: read once a second while webhook deliveries
+                                 arrive, and before and after every run for the Workers' lease rounds
+          --worker-slots <n>     The slots of all Workers together (default: 8), for the share of queue
+                                 samples in which every slot ran a job; needs --database
           --mi-commit <n>        Only measure the commits of an n-child multi-instance task (at most 1,000), with
                                  no Worker running, and exit; needs --database and --stub
           --mi-subscriptions <a,b> Active subscriptions for each setting of --mi-commit (default: 0,1,100)

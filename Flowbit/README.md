@@ -1288,11 +1288,12 @@ except how soon the last delivery runs.
   unchanged: a delivery never asks for a broadcast row, and every recount, cancel,
   settle, and retry takes the broadcast row first.
 - **Leasing.** `WorkflowJobLeaseRequest.MaxSignalShareCount` bounds the share jobs a
-  lease round may take; it defaults to unbounded. The three acquisition queries
-  leave share jobs out before their fairness ranking when it is 0, so a family's
-  other jobs never wait behind a share job the round would skip, and the selection
-  loop stops taking share jobs at the bound otherwise. Unsplit delivery jobs are
-  never counted. The Worker passes `FlowbitWorker:SignalShareConcurrency` (by default
+  lease round may take; it defaults to unbounded. The three candidate statements of a
+  queue class leave share jobs out before their fairness ranking when it is 0, so a
+  family's other jobs never wait behind a share job the round would skip, and the
+  round's choice stops taking share jobs at the bound otherwise. Unsplit delivery
+  jobs are never counted. Share jobs count as activity jobs toward a Worker's
+  [guaranteed activity share](#durable-async-work-and-timers). The Worker passes `FlowbitWorker:SignalShareConcurrency` (by default
   2, the default number of jobs of one split definition) minus its running share
   jobs, and asks `GetNextWakeAtAsync(includeSignalShares: false)` when
   it has no share slot. `GetQueueStatisticsAsync`, retention's overload check, and
@@ -1763,7 +1764,32 @@ connection lost mid-body keeps the received status.
 
 Worker defaults are eight total slots, six activity slots, and four concurrent
 activity jobs per instance. Two slots therefore remain available for
-timer/control work. PostgreSQL notifications are wake-up hints; one-second
+timer/control work. Activity jobs are script and service tasks, signal
+deliveries, and batch jobs; control jobs are timer firings and other short engine
+steps. A lease round takes control jobs first, except that it takes activity jobs
+first while fewer of them run than `FlowbitWorker:GuaranteedActivityConcurrency`
+says: unset, half of the activity slots rounded up, three at the defaults. The
+option holds no slot empty, and 0 keeps control jobs first in every round. Under
+a backlog of both classes a Worker at its defaults therefore runs three activity
+jobs and five control jobs.
+
+One round reads the candidates of both classes in one batch, chooses one job for
+each fairness key in memory, leases the chosen jobs in a second batch, and
+commits: four round trips whatever it leases, because a dispatcher runs one round
+at a time and a finished job's slot stays empty until the next round ends. The
+statement for queued jobs ranks the first due jobs in queue order and ranks every
+due job only when those hold fewer fairness keys than the round asked for, so its
+cost does not grow with a backlog. It finds the instances already at
+`MaxPerInstance` once, and runs with sorting turned off, so that PostgreSQL reads
+the queue's index in order even after a backlog has left that index sparse.
+`LeaseRoundComparisonTests` compares a round's choice with the round it replaced.
+A change of a leased job's state is saved in the transaction that locked the job,
+without Entity Framework's automatic savepoint. A savepoint left the replaced row
+version with a multixact, whose index entries PostgreSQL never marks dead during
+a scan, so every round read the entry of each job that had left `running` until
+the job table was next vacuumed.
+
+PostgreSQL notifications are wake-up hints; one-second
 polling remains authoritative, a finished job immediately wakes its dispatcher
 to refill the slot, and an idle dispatcher shortens its backoff to the next
 persisted due or lease-expiry deadline. Calls have at-least-once

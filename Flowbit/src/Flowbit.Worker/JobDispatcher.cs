@@ -43,11 +43,13 @@ public sealed class JobDispatcher(
             }
 
             var signalShareSlots = options.EffectiveSignalShareConcurrency;
+            var guaranteedActivitySlots = options.EffectiveGuaranteedActivityConcurrency;
             logger.LogInformation(
-                "Flowbit worker {WorkerId} started with concurrency {Concurrency} ({ActivityConcurrency} activity slots, {SignalShareConcurrency} of them for the share jobs of split signal broadcasts).",
+                "Flowbit worker {WorkerId} started with concurrency {Concurrency} ({ActivityConcurrency} activity slots, {GuaranteedActivityConcurrency} of them picked before control jobs, {SignalShareConcurrency} for the share jobs of split signal broadcasts).",
                 _workerId,
                 options.MaxConcurrency,
                 options.ActivityConcurrency,
+                guaranteedActivitySlots,
                 signalShareSlots);
 
             // Startup jitter avoids a polling herd when many replicas deploy together.
@@ -64,6 +66,12 @@ public sealed class JobDispatcher(
                 var activityFree = Math.Max(0, options.ActivityConcurrency - runningActivities);
                 var runningShares = _running.Values.Count(item => item.IsSignalShare);
                 var shareFree = Math.Max(0, signalShareSlots - runningShares);
+                // While fewer activity jobs run than this Worker guarantees, the round takes due
+                // activity jobs first, up to the missing number (PERF-01 phase 4). Share jobs are
+                // activity jobs here, and their own allowance still bounds them.
+                var activityFirst = Math.Min(
+                    activityFree,
+                    Math.Max(0, guaranteedActivitySlots - runningActivities));
 
                 IReadOnlyList<WorkflowJobLeaseRecord> leases = [];
                 DateTimeOffset? nextWakeAt = null;
@@ -81,7 +89,8 @@ public sealed class JobDispatcher(
                                 Math.Min(activityFree, options.BatchSize),
                                 options.MaxPerInstance,
                                 options.LeaseDuration,
-                                shareFree),
+                                shareFree,
+                                Math.Min(activityFirst, options.BatchSize)),
                             stoppingToken);
                         if (leases.Count == 0)
                         {

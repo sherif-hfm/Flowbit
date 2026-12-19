@@ -457,6 +457,162 @@ public sealed class WorkerDispatcherTests
         Assert.Contains("flowbit_worker_queue_lag_seconds_count 1", telemetry.ExportPrometheus());
     }
 
+    // PERF-01 phase 4: the activity jobs a Worker guarantees
+
+    [Fact]
+    public async Task EachLeaseRoundAsksForTheGuaranteedActivityJobsThatAreMissing()
+    {
+        var repository = new DispatcherJobRepository([NewLease(1), NewLease(2), NewControlLease(3)]);
+        var processor = new BlockingProcessor();
+        await using var services = NewServices(repository, processor);
+        using var telemetry = new WorkerTelemetry();
+        var options = NewOptions(maxConcurrency: 8);
+        options.ActivityConcurrency = 6;
+        Assert.Null(options.GuaranteedActivityConcurrency);
+        using var dispatcher = NewDispatcher(services, new DelayWakeupSignal(), options, telemetry);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        await WaitUntilAsync(() => processor.StartedCount == 3);
+        await WaitUntilAsync(() => repository.Requests.Count >= 4);
+
+        // Three of six activity slots by default: the rounds asked for 3, then 2 and 1 as activity
+        // jobs started. A control job changes nothing, so the fourth round still asks for 1.
+        Assert.Equal([3, 2, 1, 1], repository.Requests.Take(4).Select(request => request.ActivityFirstCount));
+        await dispatcher.StopAsync(CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(0, 6, 0, 0)]
+    [InlineData(6, 6, 6, 5)]
+    [InlineData(2, 1, 1, 0)]
+    public async Task TheGuaranteedActivityJobsAskedForNeverPassTheOptionOrTheFreeActivitySlots(
+        int guaranteed,
+        int activitySlots,
+        int first,
+        int afterOneActivityJob)
+    {
+        var repository = new DispatcherJobRepository([NewLease(1)]);
+        var processor = new BlockingProcessor();
+        await using var services = NewServices(repository, processor);
+        using var telemetry = new WorkerTelemetry();
+        var options = NewOptions(maxConcurrency: 8);
+        options.ActivityConcurrency = activitySlots;
+        options.GuaranteedActivityConcurrency = Math.Min(guaranteed, activitySlots);
+        using var dispatcher = NewDispatcher(services, new DelayWakeupSignal(), options, telemetry);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        await WaitUntilAsync(() => repository.Requests.Count >= 2);
+        await dispatcher.StopAsync(CancellationToken.None);
+
+        Assert.Equal([first, afterOneActivityJob], repository.Requests.Take(2).Select(request => request.ActivityFirstCount));
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(0, false)]
+    public async Task AnActivityJobStartsBesideABacklogOfControlJobsOnlyWithAGuaranteedShare(int? guaranteed, bool starts)
+    {
+        // A queue with more due control jobs than the Worker has slots and one due activity job. Like
+        // the repository, it gives control jobs every slot unless the round asks for activity jobs first.
+        var nextControl = 100;
+        var activityLeft = 1;
+        var repository = new DispatcherJobRepository([])
+        {
+            LeaseRound = request =>
+            {
+                var leases = new List<WorkflowJobLeaseRecord>();
+                if (request.ActivityFirstCount > 0 && Interlocked.Exchange(ref activityLeft, 0) == 1)
+                {
+                    leases.Add(NewLease(1));
+                }
+
+                while (leases.Count < request.MaxCount)
+                {
+                    leases.Add(NewControlLease(Interlocked.Increment(ref nextControl)));
+                }
+
+                return leases;
+            }
+        };
+        var processor = new RecordingBlockingProcessor();
+        await using var services = NewServices(repository, processor);
+        using var telemetry = new WorkerTelemetry();
+        var options = NewOptions(maxConcurrency: 4);
+        options.GuaranteedActivityConcurrency = guaranteed;
+        using var dispatcher = NewDispatcher(services, new DelayWakeupSignal(), options, telemetry);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        await WaitUntilAsync(() => processor.Started.Count == 4);
+        await dispatcher.StopAsync(CancellationToken.None);
+
+        Assert.Equal(starts, processor.Started.Contains(1));
+        Assert.Equal(starts ? 3 : 4, processor.Started.Count(id => id > 100));
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(3, 2)]
+    [InlineData(6, 3)]
+    [InlineData(8, 4)]
+    public void GuaranteedActivityConcurrency_DefaultsToHalfOfTheActivitySlotsRoundedUp(int activitySlots, int expected)
+    {
+        var options = new WorkerOptions { MaxConcurrency = 64, ActivityConcurrency = activitySlots };
+        options.Validate();
+        Assert.Equal(expected, options.EffectiveGuaranteedActivityConcurrency);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(7)]
+    public void GuaranteedActivityConcurrency_OutsideZeroToTheActivitySlotsIsRefused(int value)
+    {
+        var options = new WorkerOptions { ActivityConcurrency = 6, GuaranteedActivityConcurrency = value };
+        var refused = Assert.Throws<InvalidOperationException>(options.Validate);
+        Assert.Contains("GuaranteedActivityConcurrency", refused.Message);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(6)]
+    public void GuaranteedActivityConcurrency_FromZeroToTheActivitySlotsIsAccepted(int value)
+    {
+        var options = new WorkerOptions { ActivityConcurrency = 6, GuaranteedActivityConcurrency = value };
+        options.Validate();
+        Assert.Equal(value, options.EffectiveGuaranteedActivityConcurrency);
+    }
+
+    [Fact]
+    public void QueueLag_IsReportedForEachQueueClassAndAnEmptyRoundIsCounted()
+    {
+        using var telemetry = new WorkerTelemetry();
+        var now = DateTimeOffset.UtcNow.AddSeconds(30);
+        telemetry.RecordAcquisition([NewLease(1), NewLease(2), NewControlLease(3), NewShareLease(4)], TimeSpan.FromMilliseconds(1), now);
+        telemetry.RecordAcquisition([], TimeSpan.FromMilliseconds(1), now);
+        telemetry.RecordAcquisition([], TimeSpan.FromMilliseconds(1), now);
+
+        var metrics = telemetry.ExportPrometheus();
+        // A share job waits for a share slot on purpose, so it is in no lag series.
+        Assert.Contains("flowbit_worker_queue_lag_seconds_count 3", metrics);
+        Assert.Contains("flowbit_worker_activity_queue_lag_seconds_count 2", metrics);
+        Assert.Contains("flowbit_worker_control_queue_lag_seconds_count 1", metrics);
+        Assert.Contains("flowbit_worker_acquisition_empty_total 2", metrics);
+        Assert.Contains("flowbit_worker_acquisition_duration_seconds_count 3", metrics);
+    }
+
+    [Fact]
+    public void QueueDepth_IsReportedForEachQueueClass()
+    {
+        using var telemetry = new WorkerTelemetry();
+        telemetry.RecordQueueSnapshot(new WorkflowJobQueueStatisticsRecord(7, null, 2, 0, 0, DateTimeOffset.UtcNow));
+
+        var metrics = telemetry.ExportPrometheus();
+        Assert.Contains("flowbit_worker_queue_runnable_depth 7", metrics);
+        Assert.Contains("flowbit_worker_queue_runnable_control_depth 2", metrics);
+        Assert.Contains("flowbit_worker_queue_runnable_activity_depth 5", metrics);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -566,6 +722,27 @@ public sealed class WorkerDispatcherTests
             token,
             1,
             attemptNumber);
+    }
+
+    /// <summary>A leased control job, such as a timer firing.</summary>
+    private static WorkflowJobLeaseRecord NewControlLease(int id)
+    {
+        var lease = NewLease(id, kind: WorkflowJobKinds.Timer, phase: WorkflowJobKinds.Timer);
+        return lease with { Job = lease.Job with { QueueClass = WorkflowJobClasses.Control } };
+    }
+
+    /// <summary>Holds every job it starts until it is cancelled, and records which jobs started.</summary>
+    private sealed class RecordingBlockingProcessor : IWorkflowJobProcessor
+    {
+        public ConcurrentQueue<long> Started { get; } = new();
+
+        public async Task ProcessAsync(
+            WorkflowJobLeaseRecord lease,
+            CancellationToken cancellationToken)
+        {
+            Started.Enqueue(lease.Job.Id);
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
     }
 
     private sealed class BlockingProcessor : IWorkflowJobProcessor
@@ -731,6 +908,9 @@ public sealed class WorkerDispatcherTests
         public ConcurrentQueue<WorkflowJobLeaseRequest> Requests { get; } = new();
         public ConcurrentQueue<bool> WakeQueries { get; } = new();
 
+        /// <summary>Answers a round from the request, in place of one queued lease for each round.</summary>
+        public Func<WorkflowJobLeaseRequest, IReadOnlyList<WorkflowJobLeaseRecord>>? LeaseRound { get; init; }
+
         public Task<IReadOnlyList<WorkflowJobLeaseRecord>> LeaseRunnableAsync(
             WorkflowJobLeaseRequest request,
             CancellationToken cancellationToken)
@@ -741,8 +921,9 @@ public sealed class WorkerDispatcherTests
             {
                 FirstAcquisition.TrySetResult();
             }
-            IReadOnlyList<WorkflowJobLeaseRecord> result =
-                _leases.TryDequeue(out var lease) ? [lease] : [];
+            IReadOnlyList<WorkflowJobLeaseRecord> result = LeaseRound is not null
+                ? LeaseRound(request)
+                : _leases.TryDequeue(out var lease) ? [lease] : [];
             return Task.FromResult(result);
         }
 

@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | In progress since 2026-12-07: phases 1, 2, and 3 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07), [phase 2 results](#phase-2-results-2026-12-09), and [phase 3 results](#phase-3-results-2026-12-12). Phase 3's measurements found that inboxes slow down between vacuums of `user_tasks`; a migration now has autovacuum vacuum the table sooner, see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). Phases 4 to 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
+| Status | In progress since 2026-12-07: phases 1, 2, and 3 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07), [phase 2 results](#phase-2-results-2026-12-09), and [phase 3 results](#phase-3-results-2026-12-12). Phase 3's measurements found that inboxes slow down between vacuums of `user_tasks`; a migration now has autovacuum vacuum the table sooner, see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). Phase 4 was planned on 2026-12-18 from its [evidence](#phase-4-evidence-2026-12-18) and agreed by the user the same day, then implemented on 2026-12-18 and 19 and measured on 2026-12-19, see [phase 4 results](#phase-4-results-2026-12-18); phases 5 and 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
 | Category | Performance and capacity |
 | Effort | L for all six phases; the first release is S, then M to L, then M |
 | Priority | Not ranked |
@@ -22,7 +22,7 @@ Keep a deployment fast as its data grows, then raise how much work it carries, i
 5. Run fewer database statements for each transition.
 6. Store less for each completed instance.
 
-The first release is phases 1 to 3, and all three are implemented, as [status by part](#status-by-part) says. Each later phase is planned and released on its own. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
+The first release is phases 1 to 3, and all three are implemented, as [status by part](#status-by-part) says. Each later phase is planned and released on its own; [phase 4](#phase-4-the-workers-job-picking-effort-m-no-migration) is implemented and measured: a Worker's rounds take half as long, and a share of its slots keeps scripts, service calls, and signal deliveries from waiting behind every timer. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
 
 ## Why it adds value
 
@@ -94,7 +94,16 @@ All phases:
 
 ## Later releases
 
-- **A share of Worker slots for activity jobs** (phase 4). Targets: with 300 timer users and 8 signal users at the default slots, activity jobs begin within 0.5 seconds of their due time at the median and 2 seconds at p95, and timer jobs within 0.3 seconds at p95. With 600 timer users, a signal delivery begins within 5 seconds at p95 while timer jobs are queued.
+- **A share of Worker slots for activity jobs** ([phase 4](#phase-4-the-workers-job-picking-effort-m-no-migration), implemented and measured on 2026-12-19). Its criteria are measured with one Worker at its default slots beside 8 signal users, on the machine and by the method of the [phase 4 evidence](#phase-4-evidence-2026-12-18), which gives today's figures. The first two are the targets set on 2026-11-26; the others were added with the plan.
+  - [ ] With 300 timer users, activity jobs begin within 0.5 seconds of their due time at the median and 2 seconds at p95, and timer jobs within 0.3 seconds at p95. Today script jobs begin after 0.47–0.74 seconds at the median and 6.5–6.6 at p95, signal deliveries after 0.17–0.20 and 2.5–2.7, and timer jobs after 0.28–0.67 at p95. Not met, kept so by the user's decision: at the default share scripts began after 0.44 and 0.26 seconds at the median and 3.2 and 1.6 at p95, signal deliveries after 0.28 and 0.12, and 1.8 and 1.2, so activity jobs met the target in one of two runs; timer jobs began within 1.0–4.4 seconds at p95, because three slots keep running activity jobs during a wave of timers. No share kept timer jobs within 0.3 seconds; see the [phase 4 results](#phase-4-results-2026-12-18). The final build, in alternation with the build before on a larger job table: scripts after 0.44 and 0.28 seconds at the median and 2.6 at p95, against 0.61–0.73 and 5.8; signal deliveries after 0.22 and 0.18, and 1.4 and 1.5, against 0.31–0.33 and 2.4–2.7; timer jobs within 1.5–4.2 seconds at p95, against 1.0–1.5.
+  - [ ] With 600 timer users, a signal delivery begins within 5 seconds at p95 while timer jobs are queued. Today it begins after 141–142 seconds. Not met, kept so by the user's decision: 31–35 seconds at the default share. Only a share of 4 met it, at 2.9 seconds, and timers then began 20–21 seconds late at the median. The machine was 93–96% busy, so the share chooses which class waits. The final build: 39 and 43 seconds, against 156–169 for the build before in the same series.
+  - [ ] Added: with 600 timer users at least 7 of the 8 slots run a job on average over the first 250 seconds. Today 5.2–5.3 do, while 1,600 activity jobs are due. Not met: 5.7–5.8 at the default share and 5.9–6.0 without it, and 5.9–6.0 in the final build, against 4.8–5.0 for the build before in the same series. A round still takes about 22 ms on a machine this busy, and a slot stays empty while it runs.
+  - [ ] Added: with 300 timer users a round takes at most 15 ms on average, against 29–30 ms, and a round sends as many round trips for eight jobs as for one. Partly met: a round sends one batch of reads, one batch of leases, the commit, and the read of the leased jobs, whatever it leases, but it took 15.5 and 18.1 ms on average at the default share and 17.3 and 22.8 ms without it. PostgreSQL's time for a round's statements was about 3 ms of it, as before the phase; the rest is the round trips and the wait between them on a machine 83% busy. The final build took 18.9 and 15.8 ms, against 33.5 for the build before in the same series, and 14.0 and 16.6 ms beside REST calls.
+  - [x] Added: the ranking statement takes at most 2 ms with 30,000 due jobs over many instances, against 85–123 ms. On the open-task database, with 150,000 queued jobs and none due, no statement of an idle Worker averages over 5 ms, as phase 2 required. Met by the final build: 0.6–1.1 ms for control jobs and 1.0–1.9 ms for activity jobs in psql, in three timings of two runs each, except one timing of 4.0 ms; an idle Worker's statements averaged 0.12 ms at most, and all of them took 80 ms of PostgreSQL time in five minutes.
+  - [x] Added: without a guaranteed share, a round chooses the same jobs in the same order as the round it replaces, over generated queues. The existing lease, fairness, per-instance, and share-job tests pass unchanged. Met: `LeaseRoundComparisonTests` agrees over three generated seeds of 60 rounds each and four queues built for the frontier's cases, compares the job and attempt rows as well as the order, and checks that its queues reach every case of the plan; `DurableJobRepositoryTests` and `SignalDeliveryShareTests` pass without a change.
+  - [x] Added: with two Workers under the same load no job completes twice and every case completes. Met with 600 timer users: no job completed twice, none was left unfinished, no incident opened, and all 2,178 timer and 32 signal cases completed.
+  - [x] Added: 8 purchase-request users alone complete as many requests per second as before the phase, within 3%, in three runs of each build in alternation. Met: 4.93, 4.95, and 5.06 per second against 4.98, 4.91, and 4.94, a mean 0.7% higher.
+  - [x] Added: the deployment guide says how to size `MaxConcurrency`, `ActivityConcurrency`, and the new option from the Worker's own series, and [capacity planning](../deployment.md#capacity-planning) records the new figures. Met: [sizing the Worker's slots](../deployment.md#sizing-the-workers-slots) and [the Worker's job picking](../deployment.md#the-workers-job-picking).
 - **Fewer statements for each transition** (phase 5). Target: at most 550 statements for one purchase request, 40% fewer than 908, with every change measured by the statement profile.
 - **Smaller rows** (phase 6). Target: a completed purchase request adds at most 35 KB.
 - **What retention keeps.** Not planned. Retention may remove about 22 of the combined database's 49 GB; the [phase 3 evidence](#phase-3-evidence-2026-12-11) lists what stays whatever the policy. Removing a finished instance entirely would need its own item.
@@ -511,6 +520,196 @@ Measured on 2026-12-12 on the same database, machine, and PostgreSQL configurati
 
 **Tests.** New: `UserTaskVacuumMigrationTests`, on a database of its own. A fresh database gets the scale factor. A value of the deployment's own stays through Up and Down, together with another option beside it. Without one, Up adds the scale factor beside the other option and Down takes away only the scale factor. The schema and phase 3 migration tests pass beside it (13 tests), and the full suite passed all 6,726 tests. No page changed, so the browser suites were not run.
 
+### Phase 4 evidence (2026-12-18)
+
+Measured at commit `44cdcab`, the build with phases 1 to 3, on a new database, `perf_p4`, in the same PostgreSQL 17 container as before (Docker Desktop, `--shm-size=1g`). One API with a pool of 60, one Worker at its defaults (8 slots, 6 of them for activity jobs), and the load tool ran on the same machine with 4 processors. No product code changed.
+
+- **How it was measured.** 300 and 600 timer users with 8 signal users, 3 minutes of new work, two runs each after a warm-up. Beside the load tool's report, each run took the Worker's `/metrics` before and after, `pg_stat_statements` reset before it, the processor time of each process, and one sample a second of the due and the running jobs of each queue class.
+- **Words.** A *round* is one pass of the dispatcher's leasing (`LeaseRunnableAsync`): it finds due jobs and leases them, and the dispatcher runs one round at a time. *Control* jobs are timer firings and other short engine steps. *Activity* jobs are script tasks, service tasks, and signal deliveries.
+
+**The runs.** Times are how long after its due time a job began, p50 / p95. The samples cover the first 250 seconds of each run.
+
+| Measure | 300 timer users | 600 timer users |
+| --- | --- | --- |
+| Jobs leased per second | 23.5 and 23.5 | 32.6 and 32.9 |
+| Timer boundary jobs | 0.03 / 0.54 s and 0.03 / 0.28 s | 0.42 / 4.68 s and 0.46 / 3.29 s |
+| Intermediate timer jobs | 0.05 / 0.67 s and 0.05 / 0.32 s | 0.83 / 5.06 s and 0.71 / 7.90 s |
+| Reminder script jobs | 0.74 / 6.53 s and 0.47 / 6.64 s | 123 / 158 s and 115 / 149 s |
+| Signal deliveries | 0.20 / 2.68 s and 0.17 / 2.51 s | 0.85 / 142 s and 0.42 / 141 s |
+| Signal cases per second | 1.14 and 1.16 | 0.10 and 0.11 |
+| Reminders fired before their task closed | 2,007 of 2,007, twice | 309 of 3,906 and 317 of 3,918 |
+| A job ran for, median | 150–157 ms, and 190–193 ms for signal deliveries | 101–158 ms |
+| Rounds per second | 23.2 and 23.6 | 22.0 and 21.6 |
+| A round took, mean | 30.1 and 29.4 ms | 39.9 and 40.9 ms |
+| Share of the time the dispatcher spent inside a round | 70% and 69% | 88% and 88% |
+| Jobs leased in a round, mean | 1.01 and 0.99 | 1.49 and 1.52 |
+| Jobs running, mean of the samples, of 8 slots | 3.7 and 3.8 | 5.2 and 5.3 |
+| Samples with all 8 slots running | 3% and 8% | 11% and 11% |
+| Due control jobs, mean and most | 1.3 and 1.1; 21 and 17 | 32 and 26; 278 and 327 |
+| Due activity jobs, mean and most | 13 and 13; 135 and 134 | 1,618 and 1,533; 3,062 and 2,883 |
+| Samples with an activity job due | 58% and 54% | 94% and 94% |
+| Of those, with a free slot that an activity job may use | 92% and 85% | 88% and 86% |
+| Of those, with no activity job running | 22% and 19% | 63% and 60% |
+| Machine busy, of its 4 processors | 83% and 82% | 92% and 93% |
+| PostgreSQL / Worker / API / Docker's network backend, in processors | 1.05 / 0.51 / 0.43 / 0.36 and 1.07 / 0.51 / 0.44 / 0.36 | 1.38 / 0.64 / 0.43 / 0.42 and 1.41 / 0.65 / 0.44 / 0.42 |
+
+**How the ranking statement grows.** Each round ranks the due queued jobs of a class by fairness key. This is the code's statement in psql, over generated due jobs in a transaction that was rolled back. The activity statement also checks each job's instance against `MaxPerInstance`.
+
+| Due jobs of the class | Control | Activity |
+| ---: | --- | --- |
+| 100 | 0.4–0.6 ms | 0.4–0.5 ms |
+| 1,000 | 2.2–2.4 ms | 2.6–4.2 ms |
+| 3,000 | 7.5–9.5 ms | 9.0–16.3 ms |
+| 10,000 | 27–29 ms | 36–37 ms |
+| 30,000 | 85–98 ms | 105–123 ms |
+
+**Findings.**
+
+- **The Worker is not short of slots.** With 600 timer users about 1,600 activity jobs and 30 control jobs were due on average, and still only 5.2 of the 8 slots ran a job. All 8 ran in 11% of the samples. With 300 users 3.7 slots ran a job.
+- **Its lease loop is the limit.** The dispatcher runs one round at a time, and a finished job's slot stays empty until the next round ends. A round took 30–40 ms and a job about 150 ms, so the jobs that finish during one round free about 1.5 slots for the next, which is what a round leased. With 600 users the dispatcher was inside a round 88% of the time: about 22 rounds a second is what the loop can do at that cost.
+- **A round is about eleven round trips for one job.** From the code, it sends one after another:
+  - the check for exhausted leases;
+  - three ranking statements for control jobs (recovered results, expired leases, queued jobs), and three for activity jobs when a slot is left;
+  - for each job a lease update and an attempt insert, and before them, for an activity job with an instance, an advisory lock and a count;
+  - the commit, and the read of the leased jobs.
+
+  A round trip from this host to the container took 0.76 ms at the median on the idle stack (`--ping`), and several times that under load. PostgreSQL's own time for a round's statements was about 3 of the 30 ms with 300 users and 9 of the 40 ms with 600.
+- **The ranking statement reads every due job of its class.** Its time grows with the queue, as the table shows. With 600 users it averaged 4.4 and 4.8 ms, took up to 155 ms, and was the most expensive statement in the database, at 12.8% and 14.4% of execution time. With 300 users it averaged 0.58 and 0.34 ms. A backlog therefore slows the loop that has to clear it.
+- **Control jobs take every free slot first.** With 600 users no activity job was running in 60–63% of the samples in which one was due, and script jobs waited two minutes while timer jobs waited under a second at the median. With 300 users activity jobs waited only while a wave of timers was due. In one 10-second wave 2 to 21 control jobs were due, 4 to 7 ran, no activity job ran, and the due activity jobs grew from 6 to 91.
+- **At light load most rounds find nothing.** Every enqueue notifies the Workers, also for a job that is due later, and a waiting dispatcher answers each notification with a round. In the warm-up, with 60 timer users and 4 signal users, the Worker ran 1,534 rounds for 559 jobs. Under load a round is usually running when a notification arrives: with 600 users 662 of 6,514 rounds leased nothing. This costs statements at light load, not capacity under load.
+- **Two Workers reach for the same jobs.** From the code, not measured: a ranking statement chooses its candidates first and locks them afterwards with `SKIP LOCKED`, so a second Worker whose round overlaps gets none of those candidates, not the next ones. It may be one reason why two Workers on one machine were no faster.
+
+**Prototype: a ranking statement that reads a frontier.** It reads the first 64 due jobs in queue order through the existing index `IX_workflow_jobs_runnable_class_priority_due`, one priority at a time, so that it never passes a job that is not due. It ranks those 64 by fairness key. Only when they hold fewer keys than the round asked for, and more due jobs exist, does it rank all due jobs as today, in the same statement. The answer is the same because the first job in queue order is also the first job of its own key: walking the queue in order and keeping the first job of each new key gives the keys that ranking everything gives, in the same order.
+
+Both statements ran in psql without their row locks, at the same clock value, with JIT off as in the Worker's sessions. The queues were generated in transactions that were rolled back, except on the open-task database of phase 2, which was only read.
+
+| Queue | Today's statement | With a frontier |
+| --- | --- | --- |
+| 100 due of 150 queued, 100 instances | 0.41–0.52 ms | 0.38–0.48 ms |
+| 10,000 due of 15,000 queued | 26.6–29.7 ms | 0.40–0.66 ms |
+| 30,000 due of 45,000 queued, control | 79–86 ms | 0.37–0.78 ms |
+| The same, activity | 89–97 ms | 0.74–1.13 ms |
+| The same, control, over three priorities | 78–81 ms | 0.54–0.90 ms |
+| 30,000 due over 26 instances | 63–68 ms | 0.37–0.68 ms |
+| 5,000 due jobs of one instance ahead of 3 other instances | 5.9–6.9 ms | 6.0–6.3 ms |
+| 300 due jobs of one instance ahead of 2,000, activity | 6.0–6.7 ms | 6.7–7.7 ms |
+| Open-task database: 150,000 queued, none due | 0.17–0.22 ms | 0.26–0.37 ms |
+| The same database with the clock set after their due time: 150,000 due | 481–506 ms | 0.49–0.78 ms |
+
+- **The same jobs.** In these queues and three smaller ones, thirteen in all, both statements returned the same job ids in the same order.
+- **A first version failed on the open-task database.** It read the frontier with one `ORDER BY` over all priorities, and with none of 150,000 queued jobs due it read every entry of the class in the index, 963 pages in about 5 ms, where today's statement reads 3 pages. Reading one priority at a time gives the index a bound on the due time. Flowbit creates every job with priority 0, so that is one probe.
+- **One busy instance costs what it costs today.** When more due jobs of one instance stand at the head of the queue than the frontier holds, the statement ranks all due jobs, in the time today's statement takes.
+
+### Phase 4 results (2026-12-18)
+
+Measured on 2026-12-18 on `perf_p4`, on the machine, in the container, and by the method of the [phase 4 evidence](#phase-4-evidence-2026-12-18), whose runs are the figures before. The build after is commit `44cdcab` with phase 4's changes, published to the same disk as the build before. One API with a pool of 60, and one Worker at its defaults, 8 slots of which 6 may run activity jobs, with the guaranteed share that each column names. Each run had 300 or 600 timer users and 8 signal users for 3 minutes of new work, after a warm-up; the samples cover its first 250 seconds. The share at 3, the default, and at 0 ran twice each, at 2 and 4 once.
+
+**What changed.** As the [plan](#phase-4-the-workers-job-picking-effort-m-no-migration) describes. A review before the measurements changed two details. The round reads every answer of its lease batch and matches it to its job by id, so a lease that another round took in the meantime cannot shift the answers of the others; a new test holds that case. The activity candidates also allow for keys that the round's first pass looked at and left out because of the share-job allowance. The runs of the neighbours below then asked for three more changes, none of them a migration:
+
+- **The busy instances once.** The ranking statement checked each candidate's instance against `MaxPerInstance` with a subquery that rescanned every running activity job, about 70 times a round. With REST calls that answered after a second, the statement averaged 5.7 and 30.9 ms against 1.5 and 2.3 ms before the phase, and in the second run the Worker fell behind. It now finds the instances at the limit once per statement.
+- **Sorting turned off for that statement.** At 30,000 due jobs it took 28–40 ms, not under 2: the queue's partial indexes kept the pages of past backlogs (38 jobs over 2,147 pages), and with the statistics of a small queue PostgreSQL read every queued job of both classes through another index and sorted them. The round now runs the statement with `enable_sort` off, set for that statement only.
+- **Job state saved without a savepoint.** The round's checks for exhausted and expired leases slowed through the day in both builds, because every job that left `running` left an index entry that no scan could mark dead; see [open questions](#open-questions). The five changes of a job's state now save in the transaction that locked the job, without EF's automatic savepoint.
+
+**600 timer users.** Times are how long after its due time a job began, p50 / p95, in seconds.
+
+| Measure | Before | Share 0 | Share 2 | Share 3, the default | Share 4 |
+| --- | --- | --- | --- | --- | --- |
+| Jobs leased per second | 32.6 and 32.9 | 35.5 and 35.1 | 33.4 | 31.9 and 32.3 | 27.1 |
+| Intermediate timer jobs | 0.83 / 5.1 and 0.71 / 7.9 | 0.36 / 4.9 and 0.42 / 5.0 | 5.1 / 9.7 | 7.6 / 11.4 and 7.9 / 11.8 | 21 / 28 |
+| Timer boundary jobs | 0.42 / 4.7 and 0.46 / 3.3 | 0.18 / 3.1 and 0.20 / 3.1 | 4.9 / 9.5 | 7.7 / 12.8 and 7.9 / 14.2 | 20 / 26 |
+| Reminder script jobs | 123 / 158 and 115 / 149 | 102 / 134 and 102 / 136 | 62 / 97 | 23 / 38 and 24 / 38 | 0.82 / 3.8 |
+| Signal deliveries | 0.85 / 142 and 0.42 / 141 | 0.36 / 139 and 0.28 / 139 | 0.55 / 77 | 2.4 / 35 and 1.8 / 31 | 0.73 / 2.9 |
+| Reminders fired before their task closed | 309 of 3,906 and 317 of 3,918 | 349 of 3,930 and 338 of 3,918 | 552 of 3,561 | 1,632 of 3,366 and 1,607 of 3,378 | 2,211 of 2,916 |
+| A round took, mean | 39.9 and 40.9 ms | 26.6 and 22.6 ms | 30.2 ms | 25.7 and 28.6 ms | 37.7 ms |
+| Share of the time the dispatcher spent inside a round | 88% and 88% | 82% and 77% | 82% | 70% and 74% | 73% |
+| Jobs leased in a round, mean | 1.49 and 1.52 | 1.16 and 1.03 | 1.23 | 1.17 and 1.25 | 1.39 |
+| Jobs running of the 8 slots, mean: control + activity | 4.1 + 1.1 and 4.0 + 1.3 | 4.3 + 1.6 and 4.4 + 1.6 | 3.5 + 2.2 | 3.3 + 2.6 and 3.2 + 2.5 | 2.7 + 2.6 |
+| Samples with all 8 slots running | 11% and 11% | 18% and 19% | 13% | 22% and 22% | 21% |
+| Due control jobs, mean and most | 32 and 26; 278 and 327 | 19 and 20; 293 and 295 | 105; 366 | 143 and 151; 379 and 367 | 256; 445 |
+| Due activity jobs, mean and most | 1,618 and 1,533; 3,062 and 2,883 | 1,416 and 1,415; 2,681 and 2,715 | 794; 1,738 | 262 and 264; 644 and 662 | 12; 77 |
+| Samples with an activity job due and none running | 63% and 60% | 54% and 55% | 3% | 0% and 0% | 3% |
+| Machine busy, of its 4 processors | 92% and 93% | 96% and 94% | 95% | 93% and 95% | 91% |
+
+**300 timer users.**
+
+| Measure | Before | Share 0 | Share 2 | Share 3, the default | Share 4 |
+| --- | --- | --- | --- | --- | --- |
+| Jobs leased per second | 23.5 and 23.5 | 23.4 and 24.0 | 23.9 | 23.2 and 24.3 | 24.1 |
+| Intermediate timer jobs, p95 | 0.67 and 0.32 | 2.14 and 0.58 | 0.97 | 4.38 and 2.90 | 4.24 |
+| Timer boundary jobs, p95 | 0.54 and 0.28 | 0.70 and 0.21 | 0.66 | 2.18 and 1.02 | 1.66 |
+| Reminder script jobs | 0.74 / 6.5 and 0.47 / 6.6 | 0.60 / 14.7 and 0.17 / 5.3 | 0.44 / 3.5 | 0.44 / 3.2 and 0.26 / 1.6 | 0.32 / 2.0 |
+| Signal deliveries | 0.20 / 2.7 and 0.17 / 2.5 | 0.11 / 1.8 and 0.07 / 1.7 | 0.15 / 2.0 | 0.28 / 1.8 and 0.12 / 1.2 | 0.28 / 1.1 |
+| A round took, mean | 30.1 and 29.4 ms | 22.8 and 17.3 ms | 22.0 ms | 18.1 and 15.5 ms | 25.0 ms |
+| Share of the time the dispatcher spent inside a round | 70% and 69% | 64% and 57% | 60% | 52% and 51% | 63% |
+| Jobs running of the 8 slots, mean | 3.7 and 3.8 | 3.8 and 3.9 | 4.0 | 4.3 and 4.2 | 4.4 |
+| Due control jobs, most | 21 and 17 | 57 and 20 | 30 | 134 and 77 | 112 |
+| Due activity jobs, most | 135 and 134 | 269 and 136 | 82 | 82 and 40 | 62 |
+| Samples with an activity job due and none running | 22% and 19% | 22% and 18% | 4% | 0% and 3% | 1% |
+| Machine busy, of its 4 processors | 83% and 82% | 82% and 82% | 82% | 83% and 83% | 84% |
+
+**Findings.**
+
+- **Cheaper rounds gave 8% more jobs.** With control jobs first, as before (share 0), one Worker finished 35.1–35.5 jobs a second with 600 users, against 32.6–32.9, and a round took 23–27 ms, against 40–41. With 300 users a round took 17–23 ms, against 29–30.
+- **The busy machine now sets the pace, the lease loop's too.** With 600 users the machine was 93–96% busy, and more jobs came due each second than it finished, whatever the order. The Worker ran 5.7–6.0 of its 8 slots on average, not the 7 the plan estimated, because a slot stays empty while the round that refills it runs. A round is four round trips, but on a machine this busy each takes several milliseconds: PostgreSQL's time for a round's statements was about 3 ms with 300 users and 8 ms with 600, against 3 and 9 before the phase, and the rest of a round is waiting.
+- **The share moves the wait between the classes; it cannot remove it.** At the default of 3 with 600 users, reminder scripts began 23–24 seconds after their due time at the median, against 115–123, and signal deliveries within 31–35 seconds at p95, against 141–142. Timers began 7.6–7.9 seconds late at the median, against 0.4–0.8. About half the reminders fired before their task closed, against 8%. Only a share of 4 brought signal deliveries within 5 seconds, and then timers began 20–21 seconds late.
+- **With 300 users the share shortens activity's waits and lengthens the timers' in waves.** At the default, scripts began within 1.6–3.2 seconds at p95, against 6.5–6.6, and signal deliveries within 1.2–1.8, against 2.5–2.7; an activity job was due with none running in 0–3% of the samples, against 19–22%. Intermediate timer jobs began within 2.9–4.4 seconds at p95 and timer boundary jobs within 1.0–2.2, against 0.3–0.7 and 0.3–0.5. In the largest wave of the first run, 134 timer jobs were due, five control jobs and three activity jobs ran, and the oldest timer job had waited 4.5 seconds. Waves differ from run to run: without the share, one run had a wave of 57 and timers within 2.1 seconds at p95.
+- **The default stays at 3.** The user kept it on 2026-12-18 after these runs, and the two timing criteria that no share met together are recorded as not met; see [open questions](#open-questions).
+
+**The final build.** Measured on 2026-12-19 on `perf_p4`, with the three changes above, in alternation with the build before the phase, two runs of each, and a warm-up first. The tables above were measured before the three changes. `workflow_jobs` was vacuumed before every run, so each build started without dead entries. The table then held about 370,000 rows, and autovacuum waits for a fifth of them to be dead, more than one run leaves. The build before still saves through the savepoint, the third change above, so within each run its rounds read the entries of every job that the run had finished. It was slower here than in the evidence, with rounds of 59–69 ms against 40–41 ms with 600 users, and its check against `MaxPerInstance` reads the running jobs again for every candidate. The Worker ran at its defaults, so the share was 3 in the build after.
+
+| Measure | 300 timer users, before | 300 timer users, after | 600 timer users, before | 600 timer users, after |
+| --- | --- | --- | --- | --- |
+| The run took, with the backlog's end | 240 s, twice | 240 s, twice | 375 and 336 s | 240 and 239 s |
+| Jobs leased per second over the run | 23.2 and 23.2 | 23.6 and 23.7 | 25.4 and 28.3 | 33.8 and 33.2 |
+| Intermediate timer jobs, p50 / p95 | 0.07 / 1.5 and 0.06 / 1.4 s | 0.07 / 3.9 and 0.05 / 4.2 s | 1.0 / 7.4 and 0.74 / 7.1 s | 7.0 / 12.1 and 7.3 / 13.1 s |
+| Timer boundary jobs, p50 / p95 | 0.04 / 1.1 and 0.04 / 1.0 s | 0.04 / 1.5 and 0.03 / 1.8 s | 0.62 / 3.5 and 0.52 / 3.7 s | 7.0 / 10.3 and 7.1 / 13.1 s |
+| Reminder script jobs, p50 / p95 | 0.73 / 5.8 and 0.61 / 5.8 s | 0.44 / 2.6 and 0.28 / 2.6 s | 170 / 178 and 144 / 160 s | 29 / 47 and 29 / 42 s |
+| Signal deliveries, p50 / p95 | 0.33 / 2.4 and 0.31 / 2.7 s | 0.22 / 1.4 and 0.18 / 1.5 s | 32 / 169 and 21 / 156 s | 12 / 43 and 12 / 39 s |
+| Signal cases per second | 1.13 and 1.13 | 1.34 and 1.40 | 0.04 and 0.05 | 0.11 and 0.11 |
+| Timer cases completed | 1,323 and 1,324 | 1,321 and 1,320 | 2,531 and 2,528 | 2,262 and 2,229 |
+| Reminders fired before their task closed | all, twice | all, twice | 300 of 3,795 and 310 of 3,792 | 1,208 of 3,390 and 1,277 of 3,342 |
+| A round took, mean | 33.5 and 33.5 ms | 18.9 and 15.8 ms | 69.4 and 59.4 ms | 22.4 and 21.7 ms |
+| Share of the time the dispatcher spent inside a round | 70% and 71% | 56% and 50% | 90% and 90% | 67% and 65% |
+| Ranking statement for queued jobs, mean | 0.31 and 0.38 ms | 0.23 and 0.19 ms | 23.3 and 16.9 ms | 1.00 and 0.61 ms |
+| Statement for expired leases, mean | 0.32 and 0.35 ms | Not among the 30 costliest statements | 0.55 and 0.70 ms | Not among the 30 costliest |
+| Check for exhausted leases, mean | 0.89 and 0.97 ms | Under 0.24 and 0.21 ms: not among the 30 costliest | 1.14 and 1.30 ms | Under 0.34 and 0.35 ms: not among the 30 costliest |
+| Jobs running of the 8 slots, mean: control + activity | 1.9 + 2.0, twice | 1.9 + 2.3 and 2.0 + 2.2 | 4.0 + 0.8 and 4.1 + 0.9 | 3.3 + 2.5 and 3.5 + 2.5 |
+| Samples with all 8 slots running | 9% and 7% | 16% and 16% | 11% and 14% | 28% and 29% |
+| Samples with an activity job due and none running | 15% and 19% | 1% and 2% | 71% and 69% | 0% and 0% |
+| Machine busy, of its 4 processors | 84% and 84% | 82% and 83% | 82% and 90% | 95% and 94% |
+
+**REST service tasks beside the timers.** 300 timer users, 8 signal users, and 16 REST users whose stub answered after one second, so that each REST job holds an activity slot for a second.
+
+| Measure | Before | After |
+| --- | --- | --- |
+| REST cases per second | 1.88 and 1.77 | 2.25 and 2.02 |
+| From the REST job's creation to the next task, p50 / p95 | 5.7 / 8.9 and 5.1 / 10.6 s | 4.0 / 6.5 and 4.4 / 8.4 s |
+| Service and script jobs began after due, p50 / p95 | 4.8 / 8.0 and 4.1 / 9.1 s | 2.8 / 6.2 and 3.2 / 7.5 s |
+| Signal deliveries, p50 / p95 | 4.5 / 7.8 and 3.4 / 9.9 s | 2.7 / 5.3 and 3.2 / 7.8 s |
+| Intermediate timer jobs, p95 | 1.2 and 1.7 s | 2.4 and 2.7 s |
+| A round took, mean | 28.9 and 29.8 ms | 14.0 and 16.6 ms |
+| Ranking statement for queued jobs, mean | 0.95 and 0.76 ms | 0.30 and 0.28 ms |
+| Jobs running of the 8 slots, mean | 4.7 and 4.8 | 5.2 and 5.2 |
+| Samples with an activity job due and none running | 8% and 13% | 0% and 0% |
+| Machine busy | 83% and 81% | 82% and 88% |
+
+**The neighbours.** With the final build unless a line says otherwise, each beside the timer and signal load.
+
+- **Two Workers** with 600 timer users and `sql/replica-checks.sql`: no job completed twice, no job was left unfinished, no incident opened, and every case completed (2,178 timer and 32 signal cases, none failed). Seven attempts ended cancelled because their work ended while they ran, as in the one-Worker runs with 600 users. Together the two finished 31.1 jobs a second without the cancelled ones, against 33.3–34.0 for one Worker of the same build: the machine was 97% busy, and a second Worker on it added nothing. The first Worker's rounds took 45.9 ms and its ranking statement 1.26 ms, against 67.6 and 3.81 ms before the savepoint change and 105 and 14.0 ms before the three changes.
+- **More slots.** 12 slots of which 9 for activity jobs, with 300 timer users: rounds of 21.2 ms, 6.0 slots running a job, scripts 0.25 / 2.8 s, signal deliveries 0.16 / 1.7 s, intermediate timers 0.05 / 4.9 s, and timer boundaries 0.03 / 2.4 s, about the waits of 8 slots. 16 slots of which 12, measured before the three changes only, shortened the waits in its one run: scripts 0.16 / 1.1 s, signal deliveries 0.11 / 0.86 s, and intermediate timers within 2.1 s at p95, against 1.6–3.2, 1.2–1.8, and 2.9–4.4 s at p95 with 8 slots in that build, and PostgreSQL was busier, 1.31 processors against 1.13–1.16. With one run each and waves that differ from run to run, neither is a clear gain on this machine, so the defaults stay at 8 and 6, as the plan said.
+- **REST calls that answer after 100 ms,** before the three changes only: 2.58 REST cases a second, service and script jobs at 3.4 / 6.6 s, rounds of 36.7 ms.
+- **One large broadcast** of 10,000 deliveries with 600 timer users, on a database of its own: delivered in 436 seconds, 23.0 a second, by its two share jobs, none failed, against 447 seconds and 22.4 a second before the savepoint change. The machine was 3.4 of 4 processors busy, and a delivery cost about 233 statements, other clients included.
+- **Purchase requests alone,** 8 users, three runs of each build in alternation on a database of their own: 4.98, 4.91, and 4.94 per second before, 4.93, 4.95, and 5.06 after, a mean 0.7% higher. Before the three changes the phase's build ran 0.8% lower than the build before, so the round's changes cost a purchase request nothing these runs could measure.
+- **An idle Worker** for five minutes on the open-task database, with 150,000 queued jobs and none due: all its statements took 80 ms of PostgreSQL time. The ranking statement averaged 0.12 ms and took 1.2 ms at most; the check for exhausted leases averaged 0.02 ms.
+- **The ranking statement in psql,** over generated due jobs: 0.45–0.80 ms with 100, 0.55–0.66 ms with 10,000, and with 30,000 over as many instances 0.6–1.1 ms for control and 1.0–1.9 ms for activity, in three timings of two runs each, except one timing of 4.0 ms. With 100 due jobs of one instance at the head of 30,000, the frontier holds fewer keys than a round asks for and the statement ranks every due job: 95–210 ms, as the statement before the phase did for every queue of that size (85–123 ms in the evidence).
+
+**Findings for the final build.**
+
+- **Rounds take half as long.** With 300 timer users a round took 15.8–18.9 ms against 33.5, beside REST calls 14.0–16.6 ms against 29–30, and with 600 users 21.7–22.4 ms against 59–69. The checks for exhausted and expired leases, which in the build before read the finished jobs' entries again in every round, now take under 0.35 ms each, and the ranking statement stays at about a millisecond with several hundred activity jobs due.
+- **With 600 users the Worker leased 17–33% more jobs a second.** 33.2–33.8 against 25.4–28.3, pairing the runs in their order, and no sample had an activity job due with none running, against 69–71% of them. Scripts began about 29 seconds late at the median, against 144–170, and signal deliveries 12 seconds, against 21–32; timers began 7 seconds late, against 0.5–1.0. The machine was 94–95% busy, so the share still decides which class waits.
+- **With 300 users and beside REST calls, activity jobs wait less and timers more.** Scripts began within 2.6 seconds at p95, against 5.8, and signal cases completed at 1.34–1.40 a second, against 1.13; REST cases at 2.02–2.25, against 1.77–1.88. Timer jobs began within 1.5–4.2 seconds at p95, against 1.0–1.7, because three slots keep running activity jobs during a wave of timers, as the share runs above showed.
+- **Slots still wait for rounds.** With 600 users 5.9–6.0 of the 8 slots ran a job on average, against the 7 the plan estimated: a round still takes 22 ms on a machine this busy, and the round trips, not PostgreSQL's time for the statements, are most of it.
+
 ### History slows every transition
 
 From [months of history](../deployment.md#months-of-history):
@@ -610,6 +809,7 @@ Purchase requests at 8 users, 300 for each run, on one small database. Only the 
 - **Timers are picked first.** `LeaseRunnableAsync` in `WorkflowJobRepository.cs` leases `control` jobs with every free slot, then gives `activity` jobs what is left. [JobDispatcher.cs](../../Flowbit/src/Flowbit.Worker/JobDispatcher.cs) caps activity jobs at `ActivityConcurrency`, which keeps two slots for control jobs, and reserves none for activity jobs.
 - **Slots were idle while jobs waited.** In the runs without preparation, the job counts and run times account for about four of the eight slots. The Worker was slow to pick jobs, not short of slots, which is why faster statements helped so much.
 - **Past capacity the order matters.** With 600 timer users and 16 slots, timer jobs began 7 to 11 seconds late and activity jobs 2 to 3 minutes late. That run did not have preparation.
+- **Measured again.** The [phase 4 evidence](#phase-4-evidence-2026-12-18) repeats these runs on the build with phases 1 to 3, and says how much of the wait comes from the ranking query, from one round at a time, and from control jobs first. The [phase 4 results](#phase-4-results-2026-12-18) say what the phase changed: a round leases in four round trips, and a share of the slots goes to activity jobs first.
 
 ### Other findings
 
@@ -674,14 +874,31 @@ Found by phase 3's measurements, on 2026-12-12, and needing a decision:
 
 - **Vacuuming `user_tasks`.** Phase 2's open-pool indexes keep an entry for every task that left a pool until a vacuum removes it, and autovacuum starts on a table of 5 million tasks only after a million dead rows. Between vacuums every pool inbox reads the dead entries: after 50,000 purchase requests, 45 ms for an empty pool instead of 0.09 ms, and the purchase rate fell from 4.90 to 3.92 per second. Three ways out: a migration that sets a lower `autovacuum_vacuum_scale_factor` (or a fixed `autovacuum_vacuum_threshold`) on `user_tasks`, only a deployment-guide recommendation, or an inbox statement that reads the pool through an index whose entries leave with the task. *Proposed: the migration, with a scale factor of 0.01, measured with the same 3 hours of purchase runs; it is a small item of its own, outside phase 3. Decided: the user asked for it on 2026-12-12, and the proposed migration was taken; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12).*
 
+Phase 4. Its design question was answered on 2026-12-18; the [phase 4 evidence](#phase-4-evidence-2026-12-18) has the measurements.
+
+- **The Worker's idle slots.** Is the wait in the ranking query, in running one acquisition round at a time, or in picking control jobs first? Measure with the acquisition telemetry before choosing a design. *Answered: in all three, in this order of weight.*
+  - *One round at a time costs the most. A round took 30–40 ms for about eleven round trips, so only 5.2 of the 8 slots ran a job while 1,600 jobs were due.*
+  - *Control jobs first is why the wait falls on activity jobs: with 600 timer users no activity job ran in 60–63% of the samples in which one was due.*
+  - *The ranking query costs little until a backlog builds, then grows with it: 4.4–4.8 ms on average with 600 users, and 27 ms at 10,000 due jobs.*
+
+Two decisions were the user's before phase 4 started. Both were decided on 2026-12-18, each as proposed:
+
+- **Cheaper rounds in this phase.** The outline had the share, a bound for the ranking query, and the review of the slot defaults. The evidence says that the share alone only moves the wait from activity jobs to timers, because the Worker runs about five of its eight slots whatever the order. *Proposed: add the round of four round trips, design part 1 of the [plan](#phase-4-the-workers-job-picking-effort-m-no-migration), to this phase. It is most of the phase's risk, because it rewrites how a lease is written. Left out, the two targets for timer and activity jobs are unlikely to hold together. Decided: add it.*
+- **A share for activity jobs.** Reserve slots with a new option, or alternate which class is picked first? What happens to deployments that tuned `ActivityConcurrency`? *Proposed: a new option, `FlowbitWorker:GuaranteedActivityConcurrency`, which is half of `ActivityConcurrency` rounded up when unset, 3 of the 8 slots at the defaults, and which keeps today's order at 0. It holds no slot empty: activity jobs are only picked first while fewer of them run than the option says. An overloaded Worker at its defaults then starts timers later than today, so that scripts, service calls, and signal deliveries start at all. Decided: the option, with that default. The alternatives were:*
+  - *A default of 0. Nothing changes until a deployment sets the option, and the criteria are then not met at the defaults.*
+  - *Alternating the two classes. It needs no option, gives each class about half of the slots under a backlog, and cannot be tuned.*
+
+One decision came back to the user after phase 4's measurements, as its plan's risks said it would:
+
+- **The default share after the runs.** No share met both timing criteria. With 300 users no run kept its timer jobs within 0.3 seconds at p95: intermediate timer jobs took 0.58–4.4 seconds at every share, and before the phase three of the four timer figures were above 0.3 too. With 600 users only a share of 4 brought signal deliveries within 5 seconds at p95, while timers then began 20–21 seconds late at the median; at 3 the deliveries took 31–35 seconds and timers 7.6–7.9. The machine was 93–96% busy, so the share only chooses which class waits; see the [phase 4 results](#phase-4-results-2026-12-18). *Proposed: keep 3, because no class then waits minutes and at 300 users every wait stays within seconds, and record both criteria as not met with this cause. Decided on 2026-12-18: keep 3.*
+- **Dead entries that no scan skips.** Found on 2026-12-18 by the runs that followed. The round's checks for exhausted and expired leases took 0.3–0.9 ms in the morning and 2–8 ms in the evening, in both builds, and set most of a round's time. Each job that leaves `running` leaves an index entry until the next vacuum. PostgreSQL normally marks such an entry dead the first time a scan passes it, but not here: the job's row was locked in the job's transaction and saved in EF's automatic savepoint, so the replaced row version carries a multixact, and a scan never marks such a version's entries dead. Every round read them all again, and autovacuum waits for 20% of the table, so the wait grows with the job table. Three ways out: save the five changes of a job's state without the savepoint, in this phase; record it and change every save in phase 5; or vacuum the job table sooner with a migration, which limits the dead entries without removing their cost. *Proposed: the first, because the round is this phase's subject and it needs no migration. Decided on 2026-12-19: the first; see the [phase 4 results](#phase-4-results-2026-12-18).*
+
 Later phases:
 
 - **Stalls.** What caused the 6-to-8-second stalls in two runs without preparation: checkpoints on the Docker disk, or something in Flowbit?
-- **The Worker's idle slots.** Is the wait in the ranking query, in running one acquisition round at a time, or in picking control jobs first? Measure with the acquisition telemetry before choosing a design.
-- **A share for activity jobs.** Reserve slots with a new option, or alternate which class is picked first? What happens to deployments that tuned `ActivityConcurrency`?
 - **Repeated reads.** Which reads may be reused inside one transaction? A row read before its `FOR UPDATE` lock must be read again after it.
 - **Fewer saves.** Does combining `SaveChanges` calls change the lock order, the order the commit-time triggers see, or what an error boundary keeps when a script fails?
-- **Savepoints.** Does any path depend on EF's automatic savepoint to continue a transaction after a failed save?
+- **Savepoints.** Does any path depend on EF's automatic savepoint to continue a transaction after a failed save? *Partly answered on 2026-12-19: the job enqueue and the saves of timer and conditional-boundary subscriptions catch a duplicate and read the existing row in the same transaction, so they need it; the saves that report a taken name end their transaction with a conflict. The five changes of a job's state did not and no longer use it. Elsewhere a save after a `FOR UPDATE` lock still leaves a multixact on the rows the transaction locked; phase 5 should check which of their indexes a scan reads often.*
 - **Synchronous REST calls.** Should saving warn about a service task without `asyncBefore` whose timeout is long?
 - **How far to go.** What throughput is enough? Phase 5 is the costly one, and its target should come from a real deployment's needs.
 - **The capture lookup.** Which fix should it get?
@@ -699,7 +916,7 @@ Each phase ends with its figures recorded on this page and in [Capacity planning
 
 ### Status by part
 
-Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then implemented, and on 2026-12-11 and 12 when phase 3 was planned, implemented, and measured. Phases 1 to 3 are implemented. The steps under phases 4 to 6 are an outline, and each of those phases needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
+Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then implemented, on 2026-12-11 and 12 when phase 3 was planned, implemented, and measured, on 2026-12-18 when phase 4 was planned, and on 2026-12-19 when it was implemented and measured. Phases 1 to 4 are implemented. The steps under phases 5 and 6 are an outline, and each of those phases needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
 
 | Part | Status | Before work starts |
 | --- | --- | --- |
@@ -707,7 +924,8 @@ Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then imple
 | Phase 2: reads at scale | Implemented | Planned and implemented on 2026-12-09, and measured the same day; see its [results](#phase-2-results-2026-12-09). The user chose to move the test databases' timer jobs one year later. Three changes went beyond the plan, each because a measurement asked for it: task distribution's statements, the multi-instance condition of task management, and the Worker's lease statement for queued jobs. |
 | Phase 3: retention | Implemented | Planned on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11), agreed by the user with all three decisions as proposed, implemented the same day, and measured on 2026-12-11 and 12; see its [results](#phase-3-results-2026-12-12). One addition went beyond the plan because a measurement asked for it: the preview answers at once for an empty table. |
 | Vacuuming `user_tasks` | Implemented | Found by phase 3's measurements, decided by the user on 2026-12-12 as proposed in [open questions](#open-questions), implemented and measured the same day; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). |
-| Phases 4 to 6 | Not planned | Each is planned on its own after the first release, starting from its own measuring step. |
+| Phase 4: Worker job picking | Implemented | Planned on 2026-12-18 from the [phase 4 evidence](#phase-4-evidence-2026-12-18), which was its measuring step, and agreed by the user the same day with both decisions as proposed: cheaper rounds belong to the phase, and the share is a new option that defaults to half the activity slots; see [open questions](#open-questions). Implemented on 2026-12-18 and 19 and measured on 2026-12-19; see its [results](#phase-4-results-2026-12-18). Three changes went beyond the plan, each because a measurement asked for it: the ranking statement finds the instances at `MaxPerInstance` once, runs with sorting turned off, and the five changes of a leased job's state save without EF's savepoint, which the user chose on 2026-12-19. Five of its nine criteria are met. The two timing criteria are not, by the user's decision to keep the default share at 3, and neither are seven of eight slots in use or rounds of 15 ms with 300 timer users on this machine. |
+| Phases 5 and 6 | Not planned | Each is planned on its own, starting from its own measuring step. |
 | Webhook capture lookup | Needs a decision | The choice of fix and of when it ships. Its steps are otherwise complete. |
 
 ### Risk to current features
@@ -719,12 +937,12 @@ No phase is meant to change what a workflow does, what an API returns, or what a
 | 1. Quick fixes | Low | Building an index on a large table can hold its writes. Without JIT, a rare heavy statement over many rows may run slower. A host that keeps running through a schema change can fail on a prepared statement until it reconnects. A deployment behind a transaction-mode connection pooler cannot use prepared statements. PostgreSQL may reuse one plan where a fresh plan was faster, which matters most on a large database. A pool that is too small makes requests wait for a connection. | The index is measured by hand first. The settings are connection-string or database values, so a deployment can turn them off without a new build. The test suites and the probes on the large databases run with them on before they become defaults. |
 | 2. Reads at scale | High | The inbox statement carries the rules for who sees a task: roles, assignment, claims, delegation, one item per actor, and visibility conditions. A rewrite could show or hide a task wrongly, or change a count, an order, or a page. A wrong wake-up time could start Worker jobs late. | The existing inbox and search tests, a test that compares the old and the new statements over generated data, and the probes. The Worker still polls on its interval if a wake-up is missed. |
 | 3. Retention | Medium | Removing more in a run holds locks longer and writes more, which can slow running work. A mistake could remove a protected row, or history without its pruned marker. A saved position that passes an instance too early leaves its rows forever. | The existing retention tests and protections, the busy-queue check, a test that compares what retention leaves with what the rules allow, and a purchase run beside retention. |
-| 4. Worker job picking | Medium | A mistake could starve timer jobs in place of activity jobs, or break the one-job-for-each-instance rule. Under overload, timers start later than today because activity jobs take a share. | The change stays inside job leasing. The existing lease and fairness tests keep running, and a new test holds a backlog of each class. |
+| 4. Worker job picking | Medium | A mistake could starve timer jobs in place of activity jobs, break the one-job-for-each-instance rule, or lease a job without its attempt row. Under overload, timers start later than today because activity jobs take a share. | The change stays inside job leasing. A test compares the new round's choices with those of the round it replaces, the existing lease and fairness tests keep running, and a new test holds a backlog of each class. |
 | 5. Fewer statements | High | This phase edits the transaction code of the engine. A reused row can be stale, a combined save can change the order that webhook capture or an error boundary sees, and such faults may show only under concurrency. | One step at a time, each behind the existing engine tests, the lock-order and capture tests, and a rerun of the load test. A step that cannot be shown safe is dropped. |
 | 6. Smaller rows | Medium | Moving the snapshots out of `node_executions` needs a migration and changes what the node-activity pages read. | A migration with a backfill, the node-execution API tests, and a browser check of the Activity pages. |
 | Capture lookup | Medium | The function runs inside the commit of every captured transition. A mistake could record an event for the wrong subscriptions, miss one, or fail the commit. | The capture tests, a test that compares the old and the new function over generated subscriptions, and the whole-suite producer sweep. |
 
-What is verified so far: phases 1 and 2 are implemented and measured; see [phase 1 results](#phase-1-results-2026-12-07) and [phase 2 results](#phase-2-results-2026-12-09). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. Phase 2's inbox, task-management, and task-distribution statements return what the replaced ones returned over generated data, and its node-execution page what the index walk returned, in tests that compare them. Two phase 2 risks showed in measurement and were handled: the new job index made the Worker's unchanged lease statement read every queued entry, so that statement now reads the clock once, and a business-key inbox read the business key once per candidate selection, so it now reads it once. A third stays: a search that passes the limit only because the cache is cold is refused where it used to finish slowly. Phase 3 is implemented and measured; see [phase 3 results](#phase-3-results-2026-12-12). What it leaves matches a fixpoint of the rules over generated data with batch sizes 1, 7, and 250, and beside the purchase load it cost at most 2.8%, also during an autovacuum of `node_executions`. Its measurements showed a phase 2 risk that phase 2's short runs could not: inboxes slow down between vacuums of `user_tasks`. A migration now has autovacuum vacuum that table once 1% of it is dead, and in 3 hours of purchase runs the inbox no longer slowed; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). No change of a later phase has been tried.
+What is verified so far: phases 1 and 2 are implemented and measured; see [phase 1 results](#phase-1-results-2026-12-07) and [phase 2 results](#phase-2-results-2026-12-09). One phase 1 risk showed: with preparation on, a host that runs through a migration that changes a returned column fails some requests once, so the deployment guide asks for a restart around such migrations. Phase 2's inbox, task-management, and task-distribution statements return what the replaced ones returned over generated data, and its node-execution page what the index walk returned, in tests that compare them. Two phase 2 risks showed in measurement and were handled: the new job index made the Worker's unchanged lease statement read every queued entry, so that statement now reads the clock once, and a business-key inbox read the business key once per candidate selection, so it now reads it once. A third stays: a search that passes the limit only because the cache is cold is refused where it used to finish slowly. Phase 3 is implemented and measured; see [phase 3 results](#phase-3-results-2026-12-12). What it leaves matches a fixpoint of the rules over generated data with batch sizes 1, 7, and 250, and beside the purchase load it cost at most 2.8%, also during an autovacuum of `node_executions`. Its measurements showed a phase 2 risk that phase 2's short runs could not: inboxes slow down between vacuums of `user_tasks`. A migration now has autovacuum vacuum that table once 1% of it is dead, and in 3 hours of purchase runs the inbox no longer slowed; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). Phase 4 is implemented and measured; see [phase 4 results](#phase-4-results-2026-12-18). Its round chooses the jobs that the replaced round chose, in the same order and with the same job and attempt rows, over generated queues, and two Workers completed no job twice. Two of its risks showed as the plan expected: under overload timers start later, and no share met both timing criteria, so the user kept the share at 3. Three costs showed that the plan had not foreseen, and each was removed: the statement for queued jobs rescanned the running jobs for each candidate; with the statistics of a small queue PostgreSQL sorted every queued job for it, a second plan of the kind the risk "one statement, two plans" named; and the statements for exhausted and expired leases, which the plan expected to stay cheap, read an entry for every job finished since the last vacuum. With the final build the full test suite (6,760 tests) passed, and so did both browser suites: 157 smoke tests and the 193 acceptance tests, which run real Workers. None of phases 5 and 6 has been tried.
 
 ### Phase 1: quick fixes (effort S, one migration)
 
@@ -1038,16 +1256,156 @@ Steps 5 and 6 build on step 4. Steps 7 and 8 depend on nothing but the migration
 - **The preview's meaning.** After a backlog is cleared the preview shows what the next runs would meet, not the protected rows that earlier runs left.
 - **A turn of ten minutes.** With several categories behind, each waits for the others' turns. The turn's length is a constant today; step 9 shortens it if completed jobs fall behind.
 
-### Phase 4: the Worker's job picking (effort M)
+### Phase 4: the Worker's job picking (effort M, no migration)
 
-1. Measure first, at 300 and 600 timer users with phase 1 in place: how long an acquisition round takes, how many rounds run each second, how many slots are busy, and how many jobs of each class are due.
-2. Give activity jobs a guaranteed share when both classes have due jobs, and keep timers first otherwise. Keep the fairness key and `MaxPerInstance`.
-3. If step 1 shows the ranking query slows as the due queue grows, bound the rows it ranks.
-4. Add a test that holds a backlog of due control jobs and shows an activity job starts, beside the existing lease and fairness tests.
-5. Review the defaults of `MaxConcurrency` and `ActivityConcurrency` against the new figures, including the calls a Worker makes at once for [REST service tasks](../deployment.md#rest-service-tasks), and document how to size them.
-6. Record the runs. Tell [EVENT-04G](event-04g-parallel-signal-delivery.md) what changed, because it also divides activity slots.
+Planned on 2026-12-18 from the [phase 4 evidence](#phase-4-evidence-2026-12-18), which replaces the outline's first step. Agreed by the user on 2026-12-18, with both decisions under [open questions](#open-questions) as proposed. No step may change what a lease is (its token, generation, and attempt row), the rule of one job for each fairness key in a round, `MaxPerInstance`, the share cap of [EVENT-04G](event-04g-parallel-signal-delivery.md), or anything a job does once it runs.
 
-EVENT-04G landed first and changed the same leasing code; rebase this phase on it. `WorkflowJobLeaseRequest` has a last parameter, `MaxSignalShareCount`, which the dispatcher fills with `FlowbitWorker:SignalShareConcurrency` minus its running share jobs. Each of the three acquisition queries in `SelectAndLeaseClassAsync` has the condition `@signal_shares_allowed OR j."Kind" <> 'signalBroadcastDeliver' OR j."Phase" <> 'deliverShare'` before its fairness ranking, and returns `is_signal_share`; the selection loop counts share jobs against the bound. `GetQueueStatisticsAsync`, retention's overload check (`IsRuntimeBusyAsync`), the `flowbit.worker.queue.lag` histogram, and `GetNextWakeAtAsync(includeSignalShares)` leave share jobs out. A guaranteed activity share should count share jobs as activity jobs and keep the share cap as a separate bound inside the activity slots.
+#### Scope and decisions
+
+- **In scope.**
+  - How a round reads and leases jobs: `LeaseRunnableAsync` and its statements in `WorkflowJobRepository.cs`.
+  - The order of the two queue classes in a round, with one new Worker option.
+  - What the dispatcher asks of a round (`JobDispatcher.cs`, `WorkflowJobLeaseRequest`), and what the Worker reports (`WorkerTelemetry.cs`).
+  - The load test, which gains the queue sample and the round figures of the evidence.
+  - The slot defaults, and how the deployment guide tells an operator to size them.
+- **Decided by the user** on 2026-12-18, each as proposed; see [open questions](#open-questions):
+  - The round of four round trips (design part 1) belongs to this phase. The outline did not have it.
+  - The share is the option of design part 3, with its default of half the activity slots.
+- **Not in scope.**
+  - What a job does and how many statements it runs: phase 5.
+  - The fairness key, `MaxPerInstance`, lease length, heartbeats, retries, incidents, and the order of recovery inside a class.
+  - Rounds for jobs that are not due. A notification for a later job still starts a round; the evidence shows that it costs statements at light load only. A later item can carry the due time in the notification.
+  - More than one round at a time, and leasing more jobs than there are free slots.
+  - The order among activity jobs. A signal delivery still waits behind the script jobs that were due before it.
+  - Two Workers reaching for the same jobs. It belongs to the two-Worker run under [remaining evidence](#remaining-evidence).
+  - Any table, index, API route, or page.
+
+#### Design
+
+**1. A round in four round trips.** A round sends today's statements together and decides in memory.
+
+1. **Read.** One batch holds the check for exhausted leases and the three candidate statements of each class that has a free slot. Each locks its candidates with `FOR UPDATE SKIP LOCKED`, as today.
+2. **Choose,** in memory, by today's rules: inside a class recovered results first, then expired leases, then queued jobs; one job for each fairness key over both classes; share jobs inside their allowance; control jobs before activity jobs, except where design part 3 says otherwise.
+3. **Lease.** One batch holds the advisory locks of the chosen activity jobs' instances, in ascending id, and then each job's lease update and attempt row. The count against `MaxPerInstance` becomes a condition of the lease update, under the same advisory lock. An attempt row is written only for a job that its update took: the statement names the round's new lease token.
+4. **Commit, then read the leased jobs,** as today.
+
+- **Round trips.** Four for any number of jobs, and three for a round that leases nothing. Today a round needs nine, two more for each control job, and four more for each activity job with an instance.
+- **Enough candidates.** A statement is asked for the slots its class may fill plus the keys the other class may take first. This is what `candidate_limit` adds today for keys that are already taken.
+- **Locks.** A candidate that the round does not choose stays locked until the commit, a few milliseconds later. Only another Worker's overlapping round notices, and it skips that job as it skips the chosen ones today.
+- **A lease that fails,** because its instance reached `MaxPerInstance` in the meantime, leaves its slot to the next round. Today's loop does not replace such a candidate either.
+- **A statement that fails** fails its batch and rolls the round back, as a failed statement does today.
+- **The same choice.** With no guaranteed share the round chooses the jobs that today's round chooses, in the same order. A test compares the two.
+- **Expected.** At the measured cost of a round trip, a round should take 12 to 15 ms where it took 30 to 40, and about 7 of the 8 slots should then run a job with 600 users. This is an estimate; step 4 measures it.
+
+**2. The ranking statement reads a frontier.** Only the statement for queued jobs changes. The two statements for expired leases rank few rows and stay.
+
+- **The frontier** is the first due jobs of the class in queue order: priority from high to low, then due time, then id. Its size is 64, or eight times the candidates asked for when that is more.
+- **Its scan** goes through `IX_workflow_jobs_runnable_class_priority_due`, one priority at a time, and ends at the first job that is not due. A probe of the same index finds each priority that queued jobs have; Flowbit creates every job with priority 0.
+- **Ranking** by fairness key is today's, over the frontier.
+- **All due jobs** are ranked, as today and in the same statement, only when the frontier is full and holds fewer keys than the candidates asked for.
+- **Filters.** Attempts left, share jobs, and the per-instance cap apply in both parts. The clock is read once for the statement, as today.
+- **The same result,** for the reason the [evidence](#phase-4-evidence-2026-12-18) gives, and by the comparison test.
+- **No index and no migration.**
+
+**3. A guaranteed share for activity jobs.**
+
+- **The option.** `FlowbitWorker:GuaranteedActivityConcurrency`, a whole number from 0 to `ActivityConcurrency`. Unset, it is half of `ActivityConcurrency`, rounded up: 3 at the defaults. 0 keeps today's order, in which control jobs always come first.
+- **The rule.** While fewer activity jobs run on this Worker than the option says, a round takes due activity jobs first, up to the missing number. Then it takes control jobs, and then activity jobs again for the slots that are left, inside `ActivityConcurrency`.
+- **No slot waits.** The option reserves nothing. With no activity job due, control jobs take every free slot, and the other way round.
+- **Under a backlog of both classes** the Worker runs that many activity jobs and gives the other slots to control jobs: 3 and 5 at the defaults, where today it runs 0 and 8.
+- **Control's own slots stay.** The `MaxConcurrency` minus `ActivityConcurrency` slots, 2 at the defaults, never run an activity job.
+- **The request.** `WorkflowJobLeaseRequest` gains a last parameter, `ActivityFirstCount`, 0 by default, so every existing caller and test leases as before. The dispatcher passes the option minus its running activity jobs, and never more than its free activity slots.
+- **One key, one job.** An instance with a due control job and a due activity job gets the activity job in a round that takes activity jobs first, and the control job otherwise. The next round takes the other.
+- **Share jobs count as activity jobs,** when the dispatcher counts its running jobs and when a round takes activity jobs first. `MaxSignalShareCount` stays a separate bound inside the activity slots. A split broadcast can therefore hold `SignalShareConcurrency` of the guaranteed slots while it delivers, 2 of 3 at the defaults. The guide will say to raise the option together with the share slots where scripts must start promptly beside large broadcasts.
+- **Each Worker applies its own option.** A Worker with `ActivityConcurrency` 0 guarantees nothing.
+- **Validation** refuses a value below 0 or above `ActivityConcurrency`. The Worker's start line reports the value in use.
+
+**4. What the Worker reports.** An operator who sizes these options needs the wait of each class.
+
+- **Lag by class.** Beside `flowbit_worker_queue_lag_seconds`, `/metrics` gets `flowbit_worker_control_queue_lag_seconds` and `flowbit_worker_activity_queue_lag_seconds`, each a count and a sum. The histogram `flowbit.worker.queue.lag` gets a `queue` tag. Share jobs stay out, as today.
+- **Depth by class.** `flowbit_worker_queue_runnable_control_depth` and `flowbit_worker_queue_runnable_activity_depth`, from the queue statistics the Worker already reads.
+- **Empty rounds.** `flowbit_worker_acquisition_empty_total` counts the rounds that leased nothing.
+- **Existing series** keep their names and meanings.
+
+**5. The load test.**
+
+- **The queue sample.** With `--database` the report adds, from one sample a second: the due and the running jobs of each class, mean and most; the share of samples in which every slot ran a job (`--worker-slots`, 8 by default); and the share in which an activity job was due while none ran.
+- **Rounds.** With `--worker-metrics`, also outside webhook runs: rounds per second, the mean round, jobs leased in a round, the share of the time spent inside a round, and empty rounds.
+- **The ranking check.** `sql/lease-ranking.sql` times the ranking statement over generated due jobs in a transaction that it rolls back.
+- **The README** describes all three, with PowerShell and Bash commands.
+
+**6. Slot defaults and sizing.** `MaxConcurrency` 8 and `ActivityConcurrency` 6 stay unless step 7 shows a clear gain from more slots on this machine; a change of a default is then the user's decision. The deployment guide gets the rule of design part 3, what each of the three slot options bounds, and which series to read before raising one, including the calls a Worker makes at once for [REST service tasks](../deployment.md#rest-service-tasks).
+
+#### Migration
+
+None. No table, column, or index changes.
+
+- **Upgrade.** Workers of both builds can run side by side: each leases from the same queue with its own statements, and a lease means the same in both. An older Worker still takes control jobs first.
+- **What an operator notices.** An overloaded Worker at its defaults starts timers later than before, because activity jobs now get their share. `GuaranteedActivityConcurrency` 0 restores the old order.
+
+#### API and Flowbit.Ui
+
+- **API.** No route, request, or response changes. The Worker's `/metrics` gains the series of design part 4.
+- **Flowbit.Ui.** No page changes, so the phase needs no real-browser verification of its own.
+
+#### Tests
+
+- **Comparison of rounds** (new, against PostgreSQL). The test project keeps today's round as a reference and runs both over generated queues without a guaranteed share; the chosen job ids and their order must match. The test also asserts that the queues reach every case below. The reference is retired with the next change of a lease rule.
+  - **Classes and states:** both classes; queued and retrying jobs; an expired lease with attempts left; an expired result-ready lease; an exhausted lease; a job that is not due.
+  - **Keys:** several jobs of one instance; a control job and an activity job of one instance; jobs without an instance, which share their workflow key, such as timer starts and signal deliveries.
+  - **Bounds:** an instance at `MaxPerInstance`; share jobs with an allowance of 0, 1, and many; `MaxCount` 1, 3, 8, and 32; `MaxActivityCount` 0, below, and equal to `MaxCount`.
+  - **The frontier:** more keys than it holds; one instance with more due jobs at the head than it holds, which makes the statement rank everything; several priorities; jobs due later between due ones.
+- **Guaranteed share** (new, repository). With a backlog of both classes a round of `n` leases with `ActivityFirstCount` `k` takes `k` activity jobs and `n − k` control jobs. With no activity job due it takes only control jobs, and with no control job due only activity jobs. Share jobs count and keep their allowance. `MaxPerInstance` and the fairness key hold. An expired activity lease still comes before the queued activity jobs.
+- **Leases and attempts** (new and existing). Each leased job has exactly one new attempt row. A job whose update did not take it has none. A recovered running lease marks its old attempt as lost, and a recovered result keeps its attempt. The existing test of the per-instance cap across two replicas passes unchanged.
+- **Dispatcher** (`WorkerDispatcherTests`). The request carries the option minus the running activity jobs, never more than the free activity slots, and 0 when the option is 0. With a backlog of control leases held, an activity job starts. The default is half of `ActivityConcurrency` rounded up, for 0, 1, 2, 3, 6, and 8 activity slots. Validation refuses −1 and a value above `ActivityConcurrency`.
+- **Telemetry** (existing class). Lag by class, with share jobs left out; depth by class; the count of empty rounds; the text of `/metrics`.
+- **Existing lease tests** stay as they are: the three fairness tests, expired leases, the leases returned after a cancelled commit, the five share-job tests, and the reconciliation of exhausted leases.
+- **Idle polling,** by phase 2's method: an idle Worker for five minutes on the open-task database, with no statement that averages over 5 ms.
+- **Two Workers** under the timer and signal load, checked with `sql/replica-checks.sql`: no job completed twice, and every case completes.
+- **Existing suites.** The full suite, and both browser suites, because the acceptance suite runs Workers.
+
+#### Documentation
+
+- [Deployment](../deployment.md): in [Worker operation](../deployment.md#worker-operation), the new option, what `ActivityConcurrency` now bounds, how a round picks jobs, and how to size the three slot options; the new series under monitoring; the new figures in [capacity planning](../deployment.md#capacity-planning), whose Worker table still shows runs from before phase 1; in the upgrade notes, that Workers of both builds can run together and that an overloaded Worker now starts timers later.
+- [Runtime reference](../../Flowbit/README.md): the paragraph on Worker defaults under durable async work, and the lease request under signal events.
+- `AGENTS.md`: the lease request's two bounds, the rules of a round's choice, the rule that the frontier must give what ranking everything gives, and that a request without `ActivityFirstCount` keeps control jobs first, which the tests that process one job rely on.
+- [EVENT-04G](event-04g-parallel-signal-delivery.md): what changed in the leasing code it shares, and that share jobs count toward the guaranteed share.
+- [Database schema reference](../database-schema.md): which index the lease of due queued jobs reads.
+- The load test's [README](../../Flowbit/tools/LifecycleLoadTest/README.md): the queue sample, the round figures, and the ranking check.
+- [Engine settings](../engine-settings.md) only where its text on Worker slots changes. The [API reference](../api-guide.md) and the [Flowbit.Ui guide](../ui-guide.md) do not change.
+- This page: the results, and each criterion checked or explained.
+
+#### Steps
+
+1. **Make the measurement repeatable.** Add the queue sample, the round figures, and the ranking check to the load test (design part 5). Repeat one run with 300 and one with 600 timer users at the current commit, and compare the tool's report with the evidence.
+2. **Write the comparison test first,** with today's round as its reference, and show that its queues reach every case.
+3. **Change the ranking statement** (design part 2). Run the comparison test, the ranking check from 100 to 30,000 due jobs, and the idle polling on the open-task database.
+4. **Change the round to two batches** (design part 1), with control jobs still first. Run the comparison test and the existing lease tests, then two runs each with 300 and 600 timer users. Record the round's time, the slots that run a job, and the delays.
+5. **Add the guaranteed share** (design part 3) with its tests. Measure 300 and 600 timer users with the option at 0, 2, 3, and 4. If the measurements favour another default than the proposed one, the user decides.
+6. **Add the Worker's series** (design part 4).
+7. **Measure the neighbours,** each beside the timer and signal load:
+   - 300 timer users with 12 slots of which 9 are for activity jobs, and with 16 and 12;
+   - REST job cases with the stub answering after 100 ms and after 1 second;
+   - one 10,000-claim broadcast with 600 timer users, on a database of its own, because its claims leave tasks without roles in every inbox;
+   - two Workers, with `sql/replica-checks.sql`;
+   - three runs of 8 purchase-request users alone, in alternation with three runs of the build before this phase.
+8. **Measure every criterion,** two runs each, and run the full suite and both browser suites.
+9. **Update the documentation** listed above, record the results on this page and in [capacity planning](../deployment.md#capacity-planning), and tell [EVENT-04G](event-04g-parallel-signal-delivery.md) what changed.
+
+Steps 3 and 4 can each land on their own. Step 5 builds on step 4, and step 6 on nothing.
+
+#### Risks of this design
+
+- **Timers start later under overload.** This is intended, and it is new for a deployment at its defaults. The share bounds it: control jobs keep every slot outside the guaranteed ones, and `GuaranteedActivityConcurrency` 0 returns to today's order.
+- **The timer target with 300 users.** The criterion asks for timer jobs within 0.3 seconds at p95, and today's runs gave 0.28 to 0.67. With the share, a timer in a wave can wait behind up to three activity jobs. If the cheaper rounds do not pay for that, the user chooses between a smaller default share and a target of 0.5 seconds.
+- **The signal target with 600 users.** Activity jobs are leased in the order they came due, so a signal delivery waits behind earlier script jobs. With 600 users scripts and signals need about 16 jobs a second. If three guaranteed slots cannot carry them, the criterion fails because of scripts, not timers; the page then records it so, and the user decides whether the default rises.
+- **The test machine is nearly full.** It was 92% busy with 600 users. Cheaper rounds free part of the Worker's 0.65 processors and of the network backend's 0.42, but the jobs themselves use most of the machine, and fuller slots put more work on PostgreSQL at once. The targets are measured, not derived.
+- **One statement, two plans.** The ranking statement is prepared, so PostgreSQL may keep one plan for it. In psql it stayed under 2 ms with a generic plan and with a custom one; step 3 measures it through the Worker.
+- **A fallback that costs what today costs.** An instance with more due jobs at the head of the queue than the frontier holds makes every round rank all due jobs, as now. A multi-instance body with a wide window can do that while its items are queued.
+- **Many priorities.** The frontier costs one index probe for each priority that queued jobs have. Flowbit creates one; a later feature that adds priorities keeps them few.
+- **Locks on candidates that are not chosen.** With several Workers more rounds meet a locked candidate. Step 7's two-Worker run checks that nothing is lost or done twice, not that two Workers are faster.
+- **A reference round in the tests.** It is a copy of today's code, kept to compare with. A later change of a lease rule must retire it and not maintain it.
+- **A deployment that tuned `ActivityConcurrency`** gets a share it did not choose. The default follows its value, and 0 turns the share off.
 
 ### Phase 5: fewer statements for each transition (effort L)
 

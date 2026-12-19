@@ -10,6 +10,19 @@ public sealed class WorkerOptions
     public int ActivityConcurrency { get; set; } = 6;
 
     /// <summary>
+    /// How many activity jobs this Worker starts ahead of control jobs (PERF-01 phase 4): while
+    /// fewer than this many activity jobs run, a lease round takes due activity jobs first, up to
+    /// the missing number. It holds no slot empty: with no activity job due, control jobs take
+    /// every free slot. Unset, it is half of <see cref="ActivityConcurrency"/>, rounded up. 0 keeps
+    /// control jobs first in every round, as before the option existed.
+    /// </summary>
+    public int? GuaranteedActivityConcurrency { get; set; }
+
+    /// <summary>The guaranteed activity slots this Worker has: <see cref="GuaranteedActivityConcurrency"/>, or its default.</summary>
+    public int EffectiveGuaranteedActivityConcurrency =>
+        GuaranteedActivityConcurrency ?? (ActivityConcurrency + 1) / 2;
+
+    /// <summary>
     /// How many share jobs of split signal broadcasts (EVENT-04G) this Worker runs at once,
     /// inside its activity slots. Unset, it is the default number of jobs of one split
     /// definition (2), so at the defaults one split definition runs at a time; it is also never
@@ -61,6 +74,8 @@ public sealed class WorkerOptions
             throw new InvalidOperationException($"{SectionName}:MaxConcurrency must be between 1 and 1024.");
         if (ActivityConcurrency < 0 || ActivityConcurrency > MaxConcurrency)
             throw new InvalidOperationException($"{SectionName}:ActivityConcurrency must be between 0 and MaxConcurrency.");
+        if (GuaranteedActivityConcurrency is { } guaranteed && (guaranteed < 0 || guaranteed > ActivityConcurrency))
+            throw new InvalidOperationException($"{SectionName}:GuaranteedActivityConcurrency must be between 0 and ActivityConcurrency.");
         if (SignalShareConcurrency is { } shares && (shares < 0 || shares > ActivityConcurrency))
             throw new InvalidOperationException($"{SectionName}:SignalShareConcurrency must be between 0 and ActivityConcurrency.");
         if (BatchSize is < 1 or > 1000)

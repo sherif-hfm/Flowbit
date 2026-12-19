@@ -15,6 +15,7 @@ public sealed class WorkerTelemetry : IDisposable
     private readonly Meter _meter = new(MeterName);
     private readonly MeterListener _runtimeListener = new();
     private readonly Counter<long> _acquired;
+    private readonly Counter<long> _emptyAcquisitions;
     private readonly Counter<long> _processed;
     private readonly Counter<long> _failed;
     private readonly Counter<long> _leaseLost;
@@ -62,6 +63,13 @@ public sealed class WorkerTelemetry : IDisposable
     private long _processingMicroseconds;
     private long _queueLagSamples;
     private long _queueLagMicroseconds;
+    private long _controlQueueLagSamples;
+    private long _controlQueueLagMicroseconds;
+    private long _activityQueueLagSamples;
+    private long _activityQueueLagMicroseconds;
+    private long _runnableControlDepth;
+    private long _runnableActivityDepth;
+    private long _emptyAcquisitionsTotal;
     private long _timerLatenessSamples;
     private long _timerLatenessMicroseconds;
     private long _runtimeRetriesTotal;
@@ -97,6 +105,9 @@ public sealed class WorkerTelemetry : IDisposable
         _acquired = _meter.CreateCounter<long>(
             "flowbit.worker.jobs.acquired",
             description: "Jobs leased by this worker replica.");
+        _emptyAcquisitions = _meter.CreateCounter<long>(
+            "flowbit.worker.acquisition.empty",
+            description: "Lease rounds that leased no job.");
         _processed = _meter.CreateCounter<long>(
             "flowbit.worker.jobs.processed",
             description: "Leased jobs whose processor returned normally.");
@@ -150,7 +161,7 @@ public sealed class WorkerTelemetry : IDisposable
         _queueLag = _meter.CreateHistogram<double>(
             "flowbit.worker.queue.lag",
             "ms",
-            "Elapsed time from a job's due time until lease acquisition.");
+            "Elapsed time from a job's due time until lease acquisition, tagged with the job's queue class.");
         _timerLateness = _meter.CreateHistogram<double>(
             "flowbit.worker.timer.lateness",
             "ms",
@@ -175,6 +186,14 @@ public sealed class WorkerTelemetry : IDisposable
             "flowbit.worker.queue.runnable.depth",
             () => Interlocked.Read(ref _runnableDepth),
             description: "Current database-observed runnable job depth.");
+        _meter.CreateObservableGauge(
+            "flowbit.worker.queue.runnable.control.depth",
+            () => Interlocked.Read(ref _runnableControlDepth),
+            description: "Current database-observed runnable control job depth.");
+        _meter.CreateObservableGauge(
+            "flowbit.worker.queue.runnable.activity.depth",
+            () => Interlocked.Read(ref _runnableActivityDepth),
+            description: "Current database-observed runnable activity job depth, without the share jobs of split signal broadcasts.");
         _meter.CreateObservableGauge(
             "flowbit.worker.queue.oldest.age",
             () => Volatile.Read(ref _oldestRunnableAgeMilliseconds),
@@ -208,6 +227,8 @@ public sealed class WorkerTelemetry : IDisposable
         Volatile.Write(ref _ready, 1);
         if (leases.Count == 0)
         {
+            _emptyAcquisitions.Add(1);
+            Interlocked.Increment(ref _emptyAcquisitionsTotal);
             return;
         }
 
@@ -223,8 +244,22 @@ public sealed class WorkerTelemetry : IDisposable
             }
 
             var queueLag = Math.Max(0, (now - lease.Job.DueAt).TotalMilliseconds);
-            _queueLag.Record(queueLag);
+            // The lag of each class tells which slot option a Worker is short of (PERF-01 phase 4).
+            var isActivity = lease.Job.QueueClass == WorkflowJobClasses.Activity;
+            _queueLag.Record(
+                queueLag,
+                new KeyValuePair<string, object?>(
+                    "queue",
+                    isActivity ? WorkflowJobClasses.Activity : WorkflowJobClasses.Control));
             RecordSample(ref _queueLagSamples, ref _queueLagMicroseconds, queueLag);
+            if (isActivity)
+            {
+                RecordSample(ref _activityQueueLagSamples, ref _activityQueueLagMicroseconds, queueLag);
+            }
+            else
+            {
+                RecordSample(ref _controlQueueLagSamples, ref _controlQueueLagMicroseconds, queueLag);
+            }
             if (lease.Job.ScheduledOccurrenceAt is DateTimeOffset occurrence)
             {
                 var lateness = Math.Max(0, (now - occurrence).TotalMilliseconds);
@@ -361,6 +396,10 @@ public sealed class WorkerTelemetry : IDisposable
     public void RecordQueueSnapshot(WorkflowJobQueueStatisticsRecord statistics)
     {
         Interlocked.Exchange(ref _runnableDepth, statistics.RunnableDepth);
+        Interlocked.Exchange(ref _runnableControlDepth, statistics.TimerControlRunnableCount);
+        Interlocked.Exchange(
+            ref _runnableActivityDepth,
+            Math.Max(0, statistics.RunnableDepth - statistics.TimerControlRunnableCount));
         Interlocked.Exchange(ref _openIncidents, statistics.OpenIncidentCount);
         Volatile.Write(
             ref _oldestRunnableAgeMilliseconds,
@@ -409,6 +448,14 @@ public sealed class WorkerTelemetry : IDisposable
             Interlocked.Read(ref _runnableDepth));
         WriteGauge(
             output,
+            "flowbit_worker_queue_runnable_control_depth",
+            Interlocked.Read(ref _runnableControlDepth));
+        WriteGauge(
+            output,
+            "flowbit_worker_queue_runnable_activity_depth",
+            Interlocked.Read(ref _runnableActivityDepth));
+        WriteGauge(
+            output,
             "flowbit_worker_queue_oldest_age_milliseconds",
             Volatile.Read(ref _oldestRunnableAgeMilliseconds));
         WriteGauge(
@@ -417,6 +464,7 @@ public sealed class WorkerTelemetry : IDisposable
             Interlocked.Read(ref _openIncidents));
 
         WriteCounter(output, "flowbit_worker_jobs_acquired_total", _acquiredTotal);
+        WriteCounter(output, "flowbit_worker_acquisition_empty_total", _emptyAcquisitionsTotal);
         WriteCounter(output, "flowbit_worker_jobs_processed_total", _processedTotal);
         WriteCounter(output, "flowbit_worker_jobs_failed_total", _failedTotal);
         WriteCounter(output, "flowbit_worker_leases_lost_total", _leaseLostTotal);
@@ -469,6 +517,16 @@ public sealed class WorkerTelemetry : IDisposable
             "flowbit_worker_queue_lag_seconds",
             _queueLagSamples,
             _queueLagMicroseconds);
+        WriteSummary(
+            output,
+            "flowbit_worker_control_queue_lag_seconds",
+            _controlQueueLagSamples,
+            _controlQueueLagMicroseconds);
+        WriteSummary(
+            output,
+            "flowbit_worker_activity_queue_lag_seconds",
+            _activityQueueLagSamples,
+            _activityQueueLagMicroseconds);
         WriteSummary(
             output,
             "flowbit_worker_timer_lateness_seconds",

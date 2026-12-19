@@ -226,6 +226,11 @@ public sealed record WorkflowJobRecord(
 /// One lease round. <see cref="MaxSignalShareCount"/> bounds the share jobs of split signal
 /// broadcasts (EVENT-04G) the round may lease, inside <see cref="MaxActivityCount"/>; the
 /// default leaves them unbounded, as before the split existed.
+/// <see cref="ActivityFirstCount"/> is how many activity jobs the round takes before any control
+/// job (PERF-01 phase 4): a Worker passes what it guarantees to activity jobs minus the activity
+/// jobs it runs. It counts inside <see cref="MaxActivityCount"/>, and share jobs count toward it.
+/// The default of 0 keeps control jobs first, which every caller that processes one job at a time
+/// relies on.
 /// </summary>
 public sealed record WorkflowJobLeaseRequest(
     string WorkerId,
@@ -233,7 +238,8 @@ public sealed record WorkflowJobLeaseRequest(
     int MaxActivityCount,
     int MaxPerInstance,
     TimeSpan LeaseDuration,
-    int MaxSignalShareCount = int.MaxValue);
+    int MaxSignalShareCount = int.MaxValue,
+    int ActivityFirstCount = 0);
 
 public sealed record WorkflowJobLeaseRecord(
     WorkflowJobRecord Job,

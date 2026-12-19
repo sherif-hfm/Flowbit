@@ -636,6 +636,70 @@ Storage follows the hybrid design:
     and commits a transition there; `SnapshotReadCoverageTests` checks that every
     statement of each route runs in one repeatable-read transaction. A new read that
     pairs rows from separate statements belongs in the snapshot and in that test.
+- **Worker lease rounds (PERF-01 phase 4).** `WorkflowJobRepository.LeaseRunnableAsync`
+  is one round, and a dispatcher runs one round at a time, so a finished job's slot
+  stays empty for as long as a round takes. A round is four round trips whatever it
+  leases; keep it so. It reads the candidates of both queue classes in one
+  `NpgsqlBatch` (the exhausted leases, then for each class the recovered results, the
+  expired leases, and the queued jobs, each locking its rows with
+  `FOR UPDATE SKIP LOCKED`), chooses in memory (`ChooseLeaseCandidates`), leases in a
+  second batch (`LeaseChosenAsync`), commits, and reads the leased jobs. Exhausted
+  leases become incidents before any job is chosen, and the candidates are then read
+  again.
+  - **The choice.** One job for each fairness key over both classes; inside a class
+    recovered results, then expired leases, then queued jobs; share jobs inside
+    `MaxSignalShareCount`, and a candidate the allowance leaves out is not replaced in
+    that round. `ActivityFirstCount` activity jobs come first, then control jobs, then
+    activity jobs for the slots left inside `MaxActivityCount`. The request's default
+    of 0 keeps control jobs first, which every caller and test helper that processes
+    one job at a time relies on. Only `JobDispatcher` passes more:
+    `FlowbitWorker:GuaranteedActivityConcurrency` (unset, half of `ActivityConcurrency`
+    rounded up) minus its running activity jobs, share jobs included, and never more
+    than its free activity slots. The option holds no slot empty. Its default is a user
+    decision; do not change it without a request.
+  - **The lease batch.** The advisory locks of the chosen activity jobs' instances
+    come first, in ascending id. The count against `MaxPerInstance` is a condition of
+    the lease update, under that lock. Each attempt statement names the round's new
+    lease token, so an attempt row is written only for a job its update took. The
+    reader steps over statements that return no rows, and each lease update returns
+    its job id, which the round checks.
+  - **The ranking statement** (`QueuedCandidatesSql`) ranks a frontier, the first due
+    jobs of a class in queue order (64, or eight for each candidate asked for), and
+    ranks every due job, in the same statement, only when the frontier is full and
+    holds fewer fairness keys than asked for. It must return what ranking everything
+    returns. The frontier is read one priority at a time, found by a probe of the
+    queue index: one ordered scan over all priorities has no bound on the due time and
+    read every queued job of the class when none was due. Flowbit creates every job
+    with priority 0; a feature that adds priorities must keep them few.
+  - **Its plan.** It finds the instances at `MaxPerInstance` once (`busy`), never
+    with a check for each candidate, which rescanned every running activity job about
+    70 times a round. The batch runs it between `SET LOCAL enable_sort = off` and
+    `SET LOCAL enable_sort TO DEFAULT`: the queue's partial indexes keep the pages of
+    past backlogs (38 jobs over 2,147 pages), and with statistics of a small queue
+    PostgreSQL otherwise read every queued job of both classes through
+    `IX_workflow_jobs_status_updated_id` and sorted them. Keep both when changing it,
+    and time a change with `sql/lease-ranking.sql` on a database a load run has used.
+  - **Dead entries a scan can skip.** The five changes of a leased job's state (stage,
+    result ready, complete, retry, incident) lock the row with `FindFencedTrackedAsync`
+    and save through `SaveInLockingTransactionAsync`, which turns off EF's automatic
+    savepoint for that save. Inside the savepoint the update ran under a subtransaction
+    id, the replaced row version got a multixact as its xmax, and PostgreSQL never marks
+    the index entry of such a version dead during a scan: the round's expired-lease
+    statements and its `busy` set read the entry of every job that had left `running`
+    until the next vacuum, 2–8 ms a statement late in a day of load runs. A new write
+    of a row that the same transaction locked `FOR UPDATE` belongs in that helper or in
+    SQL; a save that catches an error and goes on in its transaction, as `EnqueueAsync`
+    does, needs its savepoint. `JobStateChangesSaveInTheLockingTransactionWithoutASavepoint`
+    checks each change through the row's `xmin` and `xmax`.
+  - **Tests.** `LeaseRoundComparisonTests` runs `ReferenceLeaseRound`, the round as it
+    was before this phase, beside the repository's round over generated queues and
+    expects the same jobs, order, and job and attempt rows. Retire the reference with
+    the next change of a lease rule; do not maintain it. The load test's
+    `sql/lease-ranking.sql` carries a copy of the ranking statement, which a test keeps
+    equal. `LeaseRoundGuaranteedShareTests` covers the share.
+  - **Telemetry.** `flowbit.worker.queue.lag` carries a `queue` tag, and `/metrics`
+    exports the lag and the runnable depth of each class and
+    `flowbit_worker_acquisition_empty_total`; share jobs stay out of every lag series.
 
 - Workflow definitions are immutable/versioned JSONB snapshots in
   `workflow_definitions`. Each row also carries `WorkflowKey`, an indexed string
@@ -1178,8 +1242,9 @@ Storage follows the hybrid design:
     decide. A lost lease of a share job fails only its share. Only share jobs count
     against `WorkflowJobLeaseRequest.MaxSignalShareCount` (the Worker's
     `SignalShareConcurrency` minus its running share jobs; unbounded by default): the
-    three acquisition queries leave them out before the fairness ranking when none is
-    allowed, and the selection loop stops at the bound. `GetQueueStatisticsAsync`,
+    three candidate statements of a class leave them out before the fairness ranking
+    when none is allowed, and the round's choice stops at the bound. Share jobs are
+    activity jobs for the guaranteed share of PERF-01 phase 4. `GetQueueStatisticsAsync`,
     retention's overload check, the `flowbit.worker.queue.lag` histogram, and
     `GetNextWakeAtAsync(includeSignalShares: false)` leave share jobs out, because a
     Worker holds them back on purpose. A share job recounts at most every two seconds

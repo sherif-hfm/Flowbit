@@ -297,39 +297,43 @@ public sealed class WorkflowJobRepository(
             return [];
         }
 
-        var selected = new List<LeasedIdentity>(request.MaxCount);
-        var selectedFairnessKeys = new HashSet<string>(StringComparer.Ordinal);
+        // A round is four round trips whatever it leases (PERF-01 phase 4): the candidates of both
+        // classes in one batch, the choice in memory, the leases in one batch, and the commit; the
+        // read of the leased jobs follows. One round at a time is all a dispatcher runs, so a slot
+        // stays empty for as long as a round takes.
+        var activityLimit = Math.Min(request.MaxCount, Math.Max(0, request.MaxActivityCount));
+        var activityFirst = Math.Clamp(request.ActivityFirstCount, 0, activityLimit);
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await OpenExhaustedLeaseIncidentsAsync(
-            connection,
-            transaction,
-            request.MaxCount,
-            cancellationToken);
-
-        await SelectAndLeaseClassAsync(
+        var candidates = await ReadLeaseCandidatesAsync(
             connection,
             transaction,
             request,
-            WorkflowJobClasses.Control,
-            request.MaxCount,
-            selected,
-            selectedFairnessKeys,
+            activityLimit,
+            activityFirst,
+            includeExhaustedLeases: true,
             cancellationToken);
-
-        var remaining = request.MaxCount - selected.Count;
-        if (remaining > 0 && request.MaxActivityCount > 0)
+        if (candidates.ExhaustedLeaseIds.Count > 0)
         {
-            await SelectAndLeaseClassAsync(
+            // Rare. Exhausted leases become incidents before any job is chosen, so the candidates
+            // are read again afterwards, as when this check was a statement of its own.
+            await OpenExhaustedLeaseIncidentsAsync(
+                connection,
+                transaction,
+                candidates.ExhaustedLeaseIds,
+                cancellationToken);
+            candidates = await ReadLeaseCandidatesAsync(
                 connection,
                 transaction,
                 request,
-                WorkflowJobClasses.Activity,
-                Math.Min(remaining, request.MaxActivityCount),
-                selected,
-                selectedFairnessKeys,
+                activityLimit,
+                activityFirst,
+                includeExhaustedLeases: false,
                 cancellationToken);
         }
+
+        var chosen = ChooseLeaseCandidates(request, candidates, activityLimit, activityFirst);
+        var selected = await LeaseChosenAsync(connection, transaction, request, chosen, cancellationToken);
 
         // Cancellation before this point rolls the leases back. Once they are
         // committed, finish loading them even if the caller is stopping, so a
@@ -360,34 +364,16 @@ public sealed class WorkflowJobRepository(
             .ToArray();
     }
 
+    /// <summary>
+    /// Turns the exhausted leases a round's first batch found and locked
+    /// (<see cref="ExhaustedLeasesSql"/>) into incidents.
+    /// </summary>
     private static async Task OpenExhaustedLeaseIncidentsAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
-        int limit,
+        IReadOnlyList<long> ids,
         CancellationToken cancellationToken)
     {
-        var ids = new List<long>();
-        await using (var select = new NpgsqlCommand(
-            """
-            SELECT "Id"
-            FROM flowbit.workflow_jobs
-            WHERE "Status" = 'running'
-              AND "LeaseExpiresAt" <= clock_timestamp()
-              AND "AttemptCount" >= "MaxAttempts"
-            ORDER BY "LeaseExpiresAt", "Id"
-            FOR UPDATE SKIP LOCKED
-            LIMIT @limit
-            """,
-            connection,
-            transaction))
-        {
-            select.Parameters.AddWithValue("limit", Math.Max(1, limit));
-            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                ids.Add(reader.GetInt64(0));
-            }
-        }
         if (ids.Count == 0)
         {
             return;
@@ -1101,10 +1087,10 @@ public sealed class WorkflowJobRepository(
             CreatedAt = DateTimeOffset.UtcNow
         };
         dbContext.WorkflowJobSnapshots.Add(entity);
-        await dbContext.SaveChangesAsync(cancellationToken);
+        await SaveInLockingTransactionAsync(cancellationToken);
         job.SnapshotId = entity.Id;
         job.UpdatedAt = DateTimeOffset.UtcNow;
-        await dbContext.SaveChangesAsync(cancellationToken);
+        await SaveInLockingTransactionAsync(cancellationToken);
         if (transaction is not null)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -1154,7 +1140,7 @@ public sealed class WorkflowJobRepository(
             attempt.FailureDescription = job.LastFailureDescription;
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
+        await SaveInLockingTransactionAsync(cancellationToken);
         if (transaction is not null)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -1277,7 +1263,7 @@ public sealed class WorkflowJobRepository(
             attempt.FinishedAt = now;
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
+        await SaveInLockingTransactionAsync(cancellationToken);
         if (transaction is not null)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -1324,7 +1310,7 @@ public sealed class WorkflowJobRepository(
             attempt.FailureDescription = job.LastFailureDescription;
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
+        await SaveInLockingTransactionAsync(cancellationToken);
         await dbContext.Database.ExecuteSqlRawAsync(
             "SELECT pg_notify('flowbit_jobs', '')",
             cancellationToken);
@@ -1403,7 +1389,7 @@ public sealed class WorkflowJobRepository(
             attempt.FailureDescription = Truncate(details ?? summary, FailureDescriptionLimit);
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
+        await SaveInLockingTransactionAsync(cancellationToken);
         if (transaction is not null)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -2473,234 +2459,539 @@ public sealed class WorkflowJobRepository(
             incidentsDeleted);
     }
 
-    private async Task SelectAndLeaseClassAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        WorkflowJobLeaseRequest request,
-        string queueClass,
-        int limit,
-        List<LeasedIdentity> selected,
-        HashSet<string> selectedFairnessKeys,
-        CancellationToken cancellationToken)
-    {
-        if (limit <= 0)
-        {
-            return;
-        }
+    // A round's first batch. The exhausted leases it returns are locked, and
+    // OpenExhaustedLeaseIncidentsAsync turns them into incidents.
+    private const string ExhaustedLeasesSql =
+        """
+        SELECT "Id"
+        FROM flowbit.workflow_jobs
+        WHERE "Status" = 'running'
+          AND "LeaseExpiresAt" <= clock_timestamp()
+          AND "AttemptCount" >= "MaxAttempts"
+        ORDER BY "LeaseExpiresAt", "Id"
+        FOR UPDATE SKIP LOCKED
+        LIMIT @limit
+        """;
 
-        // Keep available work and expired leases in separate statements so each
-        // query can use its small partial index. Result-ready recovery is first
-        // because it never repeats the external invocation. Fairness is ranked
-        // before the candidate limit: limiting an ordered frontier first lets a
-        // single busy instance hide every other runnable instance indefinitely.
-        var candidates = new List<Candidate>(limit * 3);
-        string[] acquisitionQueries =
-        [
-            """
-            WITH ranked AS MATERIALIZED
-            (
-                SELECT
-                    j."Id",
-                    j."InstanceId",
-                    j."WorkflowKey",
-                    j."LeaseExpiresAt",
-                    row_number() OVER
-                    (
-                        PARTITION BY
-                            (j."InstanceId" IS NULL),
-                            COALESCE(j."InstanceId"::text, j."WorkflowKey")
-                        ORDER BY j."LeaseExpiresAt", j."Id"
-                    ) AS fairness_rank
-                FROM flowbit.workflow_jobs AS j
-                WHERE j."QueueClass" = @queue_class
-                  AND j."Status" = 'resultReady'
-                  AND j."LeaseExpiresAt" <= clock_timestamp()
-                  AND (@signal_shares_allowed
-                       OR j."Kind" <> 'signalBroadcastDeliver'
-                       OR j."Phase" <> 'deliverShare')
-                  AND
-                  (
-                      @enforce_instance_cap = FALSE
-                      OR j."InstanceId" IS NULL
-                      OR NOT EXISTS
-                      (
-                          SELECT 1
-                          FROM flowbit.workflow_jobs AS active
-                          WHERE active."InstanceId" = j."InstanceId"
-                            AND active."QueueClass" = 'activity'
-                            AND active."Status" IN ('running', 'resultReady')
-                            AND active."LeaseExpiresAt" > clock_timestamp()
-                          GROUP BY active."InstanceId"
-                          HAVING count(*) >= @max_per_instance
-                      )
-                  )
-            ),
-            fair AS MATERIALIZED
-            (
-                SELECT "Id", "LeaseExpiresAt"
-                FROM ranked
-                WHERE fairness_rank = 1
-                ORDER BY "LeaseExpiresAt", "Id"
-                LIMIT @candidate_limit
-            )
+    // Available work and expired leases stay in separate statements so each can use its small
+    // partial index. Result-ready recovery is first because it never repeats the external
+    // invocation. Fairness is ranked before the candidate limit: limiting an ordered frontier
+    // first lets a single busy instance hide every other runnable instance indefinitely.
+    //
+    // EVENT-04G: a Worker with no share slot left leaves the share jobs of split signal
+    // broadcasts out before the ranking, so a family's other jobs are not held behind a share
+    // job it would skip.
+    private const string ResultReadyCandidatesSql =
+        """
+        WITH ranked AS MATERIALIZED
+        (
             SELECT
                 j."Id",
                 j."InstanceId",
                 j."WorkflowKey",
-                j."Status",
-                j."AttemptCount",
-                j."MaxAttempts",
-                (j."Kind" = 'signalBroadcastDeliver' AND j."Phase" = 'deliverShare') AS is_signal_share
-            FROM fair AS f
-            INNER JOIN flowbit.workflow_jobs AS j ON j."Id" = f."Id"
-            ORDER BY f."LeaseExpiresAt", f."Id"
-            FOR UPDATE OF j SKIP LOCKED
-            """,
-            """
-            WITH ranked AS MATERIALIZED
-            (
-                SELECT
-                    j."Id",
-                    j."InstanceId",
-                    j."WorkflowKey",
-                    j."LeaseExpiresAt",
-                    row_number() OVER
-                    (
-                        PARTITION BY
-                            (j."InstanceId" IS NULL),
-                            COALESCE(j."InstanceId"::text, j."WorkflowKey")
-                        ORDER BY j."LeaseExpiresAt", j."Id"
-                    ) AS fairness_rank
-                FROM flowbit.workflow_jobs AS j
-                WHERE j."QueueClass" = @queue_class
-                  AND j."Status" = 'running'
-                  AND j."LeaseExpiresAt" <= clock_timestamp()
-                  AND j."AttemptCount" < j."MaxAttempts"
-                  AND (@signal_shares_allowed
-                       OR j."Kind" <> 'signalBroadcastDeliver'
-                       OR j."Phase" <> 'deliverShare')
-                  AND
+                j."LeaseExpiresAt",
+                row_number() OVER
+                (
+                    PARTITION BY
+                        (j."InstanceId" IS NULL),
+                        COALESCE(j."InstanceId"::text, j."WorkflowKey")
+                    ORDER BY j."LeaseExpiresAt", j."Id"
+                ) AS fairness_rank
+            FROM flowbit.workflow_jobs AS j
+            WHERE j."QueueClass" = @queue_class
+              AND j."Status" = 'resultReady'
+              AND j."LeaseExpiresAt" <= clock_timestamp()
+              AND (@signal_shares_allowed
+                   OR j."Kind" <> 'signalBroadcastDeliver'
+                   OR j."Phase" <> 'deliverShare')
+              AND
+              (
+                  @enforce_instance_cap = FALSE
+                  OR j."InstanceId" IS NULL
+                  OR NOT EXISTS
                   (
-                      @enforce_instance_cap = FALSE
-                      OR j."InstanceId" IS NULL
-                      OR NOT EXISTS
-                      (
-                          SELECT 1
-                          FROM flowbit.workflow_jobs AS active
-                          WHERE active."InstanceId" = j."InstanceId"
-                            AND active."QueueClass" = 'activity'
-                            AND active."Status" IN ('running', 'resultReady')
-                            AND active."LeaseExpiresAt" > clock_timestamp()
-                          GROUP BY active."InstanceId"
-                          HAVING count(*) >= @max_per_instance
-                      )
+                      SELECT 1
+                      FROM flowbit.workflow_jobs AS active
+                      WHERE active."InstanceId" = j."InstanceId"
+                        AND active."QueueClass" = 'activity'
+                        AND active."Status" IN ('running', 'resultReady')
+                        AND active."LeaseExpiresAt" > clock_timestamp()
+                      GROUP BY active."InstanceId"
+                      HAVING count(*) >= @max_per_instance
                   )
-            ),
-            fair AS MATERIALIZED
-            (
-                SELECT "Id", "LeaseExpiresAt"
-                FROM ranked
-                WHERE fairness_rank = 1
-                ORDER BY "LeaseExpiresAt", "Id"
-                LIMIT @candidate_limit
-            )
+              )
+        ),
+        fair AS MATERIALIZED
+        (
+            SELECT "Id", "LeaseExpiresAt"
+            FROM ranked
+            WHERE fairness_rank = 1
+            ORDER BY "LeaseExpiresAt", "Id"
+            LIMIT @candidate_limit
+        )
+        SELECT
+            j."Id",
+            j."InstanceId",
+            j."WorkflowKey",
+            j."Status",
+            j."AttemptCount",
+            j."MaxAttempts",
+            (j."Kind" = 'signalBroadcastDeliver' AND j."Phase" = 'deliverShare') AS is_signal_share
+        FROM fair AS f
+        INNER JOIN flowbit.workflow_jobs AS j ON j."Id" = f."Id"
+        ORDER BY f."LeaseExpiresAt", f."Id"
+        FOR UPDATE OF j SKIP LOCKED
+        """;
+
+    private const string ExpiredLeaseCandidatesSql =
+        """
+        WITH ranked AS MATERIALIZED
+        (
             SELECT
                 j."Id",
                 j."InstanceId",
                 j."WorkflowKey",
-                j."Status",
-                j."AttemptCount",
-                j."MaxAttempts",
-                (j."Kind" = 'signalBroadcastDeliver' AND j."Phase" = 'deliverShare') AS is_signal_share
-            FROM fair AS f
-            INNER JOIN flowbit.workflow_jobs AS j ON j."Id" = f."Id"
-            ORDER BY f."LeaseExpiresAt", f."Id"
-            FOR UPDATE OF j SKIP LOCKED
-            """,
-            """
-            WITH ranked AS MATERIALIZED
+                j."LeaseExpiresAt",
+                row_number() OVER
+                (
+                    PARTITION BY
+                        (j."InstanceId" IS NULL),
+                        COALESCE(j."InstanceId"::text, j."WorkflowKey")
+                    ORDER BY j."LeaseExpiresAt", j."Id"
+                ) AS fairness_rank
+            FROM flowbit.workflow_jobs AS j
+            WHERE j."QueueClass" = @queue_class
+              AND j."Status" = 'running'
+              AND j."LeaseExpiresAt" <= clock_timestamp()
+              AND j."AttemptCount" < j."MaxAttempts"
+              AND (@signal_shares_allowed
+                   OR j."Kind" <> 'signalBroadcastDeliver'
+                   OR j."Phase" <> 'deliverShare')
+              AND
+              (
+                  @enforce_instance_cap = FALSE
+                  OR j."InstanceId" IS NULL
+                  OR NOT EXISTS
+                  (
+                      SELECT 1
+                      FROM flowbit.workflow_jobs AS active
+                      WHERE active."InstanceId" = j."InstanceId"
+                        AND active."QueueClass" = 'activity'
+                        AND active."Status" IN ('running', 'resultReady')
+                        AND active."LeaseExpiresAt" > clock_timestamp()
+                      GROUP BY active."InstanceId"
+                      HAVING count(*) >= @max_per_instance
+                  )
+              )
+        ),
+        fair AS MATERIALIZED
+        (
+            SELECT "Id", "LeaseExpiresAt"
+            FROM ranked
+            WHERE fairness_rank = 1
+            ORDER BY "LeaseExpiresAt", "Id"
+            LIMIT @candidate_limit
+        )
+        SELECT
+            j."Id",
+            j."InstanceId",
+            j."WorkflowKey",
+            j."Status",
+            j."AttemptCount",
+            j."MaxAttempts",
+            (j."Kind" = 'signalBroadcastDeliver' AND j."Phase" = 'deliverShare') AS is_signal_share
+        FROM fair AS f
+        INNER JOIN flowbit.workflow_jobs AS j ON j."Id" = f."Id"
+        ORDER BY f."LeaseExpiresAt", f."Id"
+        FOR UPDATE OF j SKIP LOCKED
+        """;
+
+    // Queued jobs (PERF-01 phase 4). Ranking every due job of a class made a round slower as its
+    // backlog grew: 27 ms at 10,000 due jobs, in every round. The statement now ranks a frontier,
+    // the first @frontier_limit due jobs in queue order, and ranks every due job, as before and in
+    // the same statement, only when the frontier is full and holds fewer fairness keys than the
+    // round asked for. The answer is the same, because the first job in queue order is also the
+    // first job of its own key: walking the queue in order and keeping the first job of each new
+    // key gives the keys that ranking everything gives, in the same order.
+    // LeaseRoundComparisonTests compares it with the statement it replaced.
+    //
+    // The frontier is read one priority at a time. One ordered scan over all priorities has no
+    // bound on the due time, so with 150,000 queued jobs and none due it read every index entry of
+    // the class in each round. A scan of one priority ends at the first job that is not due.
+    // Flowbit creates every job with priority 0, so that is one probe.
+    //
+    // The clock is read once for the statement: PostgreSQL never bounds an index scan with
+    // clock_timestamp() itself, so with many future jobs each poll read them all (PERF-01).
+    //
+    // The instances at MaxPerInstance are found once for the statement (busy). A check for each
+    // candidate, as the other two statements make, chose an index scan of every running activity
+    // job, dead index entries included, and ran about 70 times a round: with REST calls of one
+    // second the statement averaged 5.7 and 31 ms, nearly all of it in that check. The lease
+    // update counts the instance's jobs again under its advisory lock.
+    internal const string QueuedCandidatesSql =
+        """
+        WITH RECURSIVE clock AS MATERIALIZED
+        (
+            SELECT clock_timestamp() AS read_at
+        ),
+        busy AS MATERIALIZED
+        (
+            SELECT active."InstanceId"
+            FROM flowbit.workflow_jobs AS active
+            WHERE @enforce_instance_cap
+              AND active."QueueClass" = 'activity'
+              AND active."Status" IN ('running', 'resultReady')
+              AND active."LeaseExpiresAt" > (SELECT read_at FROM clock)
+              AND active."InstanceId" IS NOT NULL
+            GROUP BY active."InstanceId"
+            HAVING count(*) >= @max_per_instance
+        ),
+        priorities AS
+        (
             (
-                SELECT
-                    j."Id",
-                    j."InstanceId",
-                    j."WorkflowKey",
-                    j."Priority",
-                    j."DueAt",
-                    row_number() OVER
-                    (
-                        PARTITION BY
-                            (j."InstanceId" IS NULL),
-                            COALESCE(j."InstanceId"::text, j."WorkflowKey")
-                        ORDER BY j."Priority" DESC, j."DueAt", j."Id"
-                    ) AS fairness_rank
+                SELECT j."Priority"
                 FROM flowbit.workflow_jobs AS j
                 WHERE j."QueueClass" = @queue_class
                   AND j."Status" IN ('queued', 'retry')
-                  -- The clock is read once for the statement: PostgreSQL never bounds an index
-                  -- scan with clock_timestamp() itself, so with many future jobs each poll read
-                  -- them all (PERF-01).
-                  AND j."DueAt" <= (SELECT clock_timestamp())
+                ORDER BY j."Priority" DESC
+                LIMIT 1
+            )
+            UNION ALL
+            SELECT
+            (
+                SELECT j."Priority"
+                FROM flowbit.workflow_jobs AS j
+                WHERE j."QueueClass" = @queue_class
+                  AND j."Status" IN ('queued', 'retry')
+                  AND j."Priority" < p."Priority"
+                ORDER BY j."Priority" DESC
+                LIMIT 1
+            )
+            FROM priorities AS p
+            WHERE p."Priority" IS NOT NULL
+        ),
+        frontier AS MATERIALIZED
+        (
+            SELECT f."Id", f."InstanceId", f."WorkflowKey", f."Priority", f."DueAt"
+            FROM priorities AS p
+            CROSS JOIN LATERAL
+            (
+                SELECT j."Id", j."InstanceId", j."WorkflowKey", j."Priority", j."DueAt"
+                FROM flowbit.workflow_jobs AS j
+                WHERE j."QueueClass" = @queue_class
+                  AND j."Status" IN ('queued', 'retry')
+                  AND j."Priority" = p."Priority"
+                  AND j."DueAt" <= (SELECT read_at FROM clock)
                   AND j."AttemptCount" < j."MaxAttempts"
                   AND (@signal_shares_allowed
                        OR j."Kind" <> 'signalBroadcastDeliver'
                        OR j."Phase" <> 'deliverShare')
-                  AND
-                  (
-                      @enforce_instance_cap = FALSE
-                      OR j."InstanceId" IS NULL
-                      OR NOT EXISTS
-                      (
-                          SELECT 1
-                          FROM flowbit.workflow_jobs AS active
-                          WHERE active."InstanceId" = j."InstanceId"
-                            AND active."QueueClass" = 'activity'
-                            AND active."Status" IN ('running', 'resultReady')
-                            AND active."LeaseExpiresAt" > clock_timestamp()
-                          GROUP BY active."InstanceId"
-                          HAVING count(*) >= @max_per_instance
-                      )
-                  )
-            ),
-            fair AS MATERIALIZED
-            (
-                SELECT "Id", "Priority", "DueAt"
-                FROM ranked
-                WHERE fairness_rank = 1
-                ORDER BY "Priority" DESC, "DueAt", "Id"
-                LIMIT @candidate_limit
-            )
+                  AND (j."InstanceId" IS NULL
+                       OR j."InstanceId" NOT IN (SELECT b."InstanceId" FROM busy AS b))
+                ORDER BY j."DueAt", j."Id"
+                LIMIT @frontier_limit
+            ) AS f
+            WHERE p."Priority" IS NOT NULL
+            ORDER BY f."Priority" DESC, f."DueAt", f."Id"
+            LIMIT @frontier_limit
+        ),
+        ranked AS MATERIALIZED
+        (
+            SELECT
+                f."Id",
+                f."Priority",
+                f."DueAt",
+                row_number() OVER
+                (
+                    PARTITION BY
+                        (f."InstanceId" IS NULL),
+                        COALESCE(f."InstanceId"::text, f."WorkflowKey")
+                    ORDER BY f."Priority" DESC, f."DueAt", f."Id"
+                ) AS fairness_rank
+            FROM frontier AS f
+        ),
+        verdict AS MATERIALIZED
+        (
+            SELECT count(*) >= @frontier_limit
+                   AND count(*) FILTER (WHERE fairness_rank = 1) < @candidate_limit AS rank_all
+            FROM ranked
+        ),
+        all_due AS MATERIALIZED
+        (
             SELECT
                 j."Id",
-                j."InstanceId",
-                j."WorkflowKey",
-                j."Status",
-                j."AttemptCount",
-                j."MaxAttempts",
-                (j."Kind" = 'signalBroadcastDeliver' AND j."Phase" = 'deliverShare') AS is_signal_share
-            FROM fair AS f
-            INNER JOIN flowbit.workflow_jobs AS j ON j."Id" = f."Id"
-            ORDER BY f."Priority" DESC, f."DueAt", f."Id"
-            FOR UPDATE OF j SKIP LOCKED
-            """
-        ];
-        foreach (var sql in acquisitionQueries)
+                j."Priority",
+                j."DueAt",
+                row_number() OVER
+                (
+                    PARTITION BY
+                        (j."InstanceId" IS NULL),
+                        COALESCE(j."InstanceId"::text, j."WorkflowKey")
+                    ORDER BY j."Priority" DESC, j."DueAt", j."Id"
+                ) AS fairness_rank
+            FROM flowbit.workflow_jobs AS j
+            WHERE (SELECT rank_all FROM verdict)
+              AND j."QueueClass" = @queue_class
+              AND j."Status" IN ('queued', 'retry')
+              AND j."DueAt" <= (SELECT read_at FROM clock)
+              AND j."AttemptCount" < j."MaxAttempts"
+              AND (@signal_shares_allowed
+                   OR j."Kind" <> 'signalBroadcastDeliver'
+                   OR j."Phase" <> 'deliverShare')
+              AND (j."InstanceId" IS NULL
+                   OR j."InstanceId" NOT IN (SELECT b."InstanceId" FROM busy AS b))
+        ),
+        fair AS MATERIALIZED
+        (
+            SELECT u."Id", u."Priority", u."DueAt"
+            FROM
+            (
+                SELECT "Id", "Priority", "DueAt", fairness_rank
+                FROM ranked
+                WHERE NOT (SELECT rank_all FROM verdict)
+                UNION ALL
+                SELECT "Id", "Priority", "DueAt", fairness_rank
+                FROM all_due
+            ) AS u
+            WHERE u.fairness_rank = 1
+            ORDER BY u."Priority" DESC, u."DueAt", u."Id"
+            LIMIT @candidate_limit
+        )
+        SELECT
+            j."Id",
+            j."InstanceId",
+            j."WorkflowKey",
+            j."Status",
+            j."AttemptCount",
+            j."MaxAttempts",
+            (j."Kind" = 'signalBroadcastDeliver' AND j."Phase" = 'deliverShare') AS is_signal_share
+        FROM fair AS f
+        INNER JOIN flowbit.workflow_jobs AS j ON j."Id" = f."Id"
+        ORDER BY f."Priority" DESC, f."DueAt", f."Id"
+        FOR UPDATE OF j SKIP LOCKED
+        """;
+
+    // The frontier holds at least this many due jobs, and eight for each candidate asked for.
+    private const int MinimumFrontierSize = 64;
+
+    // The statement for queued jobs is planned without sorts it could avoid, and the round's other
+    // statements as before. Its partial indexes hold only queued jobs, but keep the pages that a
+    // past backlog filled: on the load-test database 38 jobs over 2,147 pages. With statistics
+    // from a nearly empty queue, PostgreSQL then preferred to read every queued job of both classes
+    // through IX_workflow_jobs_status_updated_id and sort them, for the probe and the frontier
+    // alike, and with 30,000 due jobs the statement took 28-40 ms. Without that sort the probe and
+    // the frontier read an index in their own order, and stop at the jobs they need.
+    private const string QueuedCandidatesPlanSql = "SET LOCAL enable_sort = off";
+
+    private const string QueuedCandidatesPlanRestoreSql = "SET LOCAL enable_sort TO DEFAULT";
+
+    private const string LeaseJobSql =
+        """
+        UPDATE flowbit.workflow_jobs
+        SET "Status" = CASE WHEN "Status" = 'resultReady' THEN 'resultReady' ELSE 'running' END,
+            "AttemptCount" = CASE
+                WHEN "Status" = 'resultReady' THEN "AttemptCount"
+                ELSE "AttemptCount" + 1
+            END,
+            "WorkerId" = @worker_id,
+            "LeaseToken" = @lease_token,
+            "LeaseGeneration" = "LeaseGeneration" + 1,
+            "LeaseExpiresAt" = clock_timestamp() + @lease_duration,
+            "HeartbeatAt" = clock_timestamp(),
+            "StartedAt" = COALESCE("StartedAt", clock_timestamp()),
+            "UpdatedAt" = clock_timestamp()
+        WHERE "Id" = @job_id
+          AND (
+                ("Status" IN ('queued', 'retry') AND "AttemptCount" < "MaxAttempts")
+             OR ("Status" = 'running' AND "LeaseExpiresAt" <= clock_timestamp()
+                 AND "AttemptCount" < "MaxAttempts")
+             OR ("Status" = 'resultReady' AND "LeaseExpiresAt" <= clock_timestamp())
+          )
+        """;
+
+    // An activity job with an instance is leased only while its instance runs fewer activity jobs
+    // than the Worker allows. The round holds the instance's advisory lock, so replicas count one
+    // after another.
+    private const string LeaseJobInstanceCapSql =
+        """
+
+          AND
+          (
+              SELECT count(*)
+              FROM flowbit.workflow_jobs AS active
+              WHERE active."InstanceId" = @instance_id
+                AND active."QueueClass" = 'activity'
+                AND active."Status" IN ('running', 'resultReady')
+                AND active."LeaseExpiresAt" > clock_timestamp()
+          ) < @max_per_instance
+        """;
+
+    private const string LeaseJobReturningSql =
+        """
+
+        RETURNING "Id", "LeaseGeneration", "AttemptCount"
+        """;
+
+    // The three attempt statements act only for a job this round's lease update took: they name
+    // the round's new lease token.
+    private const string ExpireLostAttemptSql =
+        """
+        UPDATE flowbit.workflow_job_attempts AS a
+        SET "Status" = 'leaseLost',
+            "FinishedAt" = clock_timestamp(),
+            "FailureCode" = 'leaseExpired',
+            "FailureDescription" = 'Worker lease expired before the attempt finalized.'
+        FROM flowbit.workflow_jobs AS j
+        WHERE j."Id" = @job_id
+          AND j."LeaseToken" = @lease_token
+          AND a."JobId" = j."Id"
+          AND a."AttemptNumber" = @attempt_number
+          AND a."Status" IN ('running', 'resultReady')
+        """;
+
+    private const string InsertAttemptSql =
+        """
+        INSERT INTO flowbit.workflow_job_attempts
+            ("JobId", "AttemptNumber", "Status", "WorkerId", "LeaseGeneration", "StartedAt")
+        SELECT j."Id",
+               j."AttemptCount",
+               CASE WHEN j."Status" = 'resultReady' THEN 'resultReady' ELSE 'running' END,
+               j."WorkerId",
+               j."LeaseGeneration",
+               clock_timestamp()
+        FROM flowbit.workflow_jobs AS j
+        WHERE j."Id" = @job_id
+          AND j."LeaseToken" = @lease_token
+        """;
+
+    private const string RecoverResultAttemptSql =
+        """
+        UPDATE flowbit.workflow_job_attempts AS a
+        SET "Status" = 'resultReady',
+            "WorkerId" = j."WorkerId",
+            "LeaseGeneration" = j."LeaseGeneration"
+        FROM flowbit.workflow_jobs AS j
+        WHERE j."Id" = @job_id
+          AND j."LeaseToken" = @lease_token
+          AND a."JobId" = j."Id"
+          AND a."AttemptNumber" = j."AttemptCount"
+        """;
+
+    /// <summary>
+    /// A round's first batch: the exhausted leases, when asked for, and the candidates of each class
+    /// that has a free slot, each list in the order recovered results, expired leases, queued jobs.
+    /// Every statement locks what it returns.
+    /// </summary>
+    private static async Task<LeaseCandidates> ReadLeaseCandidatesAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        WorkflowJobLeaseRequest request,
+        int activityLimit,
+        int activityFirst,
+        bool includeExhaustedLeases,
+        CancellationToken cancellationToken)
+    {
+        await using var batch = new NpgsqlBatch(connection, transaction);
+        if (includeExhaustedLeases)
         {
-            await using var command = new NpgsqlCommand(sql, connection, transaction);
+            var exhausted = new NpgsqlBatchCommand(ExhaustedLeasesSql);
+            exhausted.Parameters.AddWithValue("limit", Math.Max(1, request.MaxCount));
+            batch.BatchCommands.Add(exhausted);
+        }
+
+        // A class is asked for the slots it may fill plus the keys the other class may take first.
+        // Without activity jobs first this is what the round asked of control jobs before, and at
+        // least what it asked of activity jobs, whose limit grew by the control jobs already leased.
+        // Activity jobs also allow for the keys their first pass looked at and left out, which a
+        // share allowance can do. A statement's first rows do not change with its limit, so asking
+        // for more never changes which jobs are chosen, only how many rows are locked.
+        AddCandidateCommands(batch, request, WorkflowJobClasses.Control, request.MaxCount + activityFirst);
+        if (activityLimit > 0)
+        {
+            AddCandidateCommands(
+                batch,
+                request,
+                WorkflowJobClasses.Activity,
+                activityLimit + request.MaxCount + activityFirst);
+        }
+
+        var exhaustedLeaseIds = new List<long>();
+        var control = new List<Candidate>();
+        var activity = new List<Candidate>();
+        await using var reader = await batch.ExecuteReaderAsync(cancellationToken);
+        if (includeExhaustedLeases)
+        {
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                exhaustedLeaseIds.Add(reader.GetInt64(0));
+            }
+
+            await reader.NextResultAsync(cancellationToken);
+        }
+
+        await ReadCandidatesAsync(reader, control, cancellationToken);
+        if (activityLimit > 0)
+        {
+            await reader.NextResultAsync(cancellationToken);
+            await ReadCandidatesAsync(reader, activity, cancellationToken);
+        }
+
+        return new LeaseCandidates(exhaustedLeaseIds, control, activity);
+    }
+
+    private static void AddCandidateCommands(
+        NpgsqlBatch batch,
+        WorkflowJobLeaseRequest request,
+        string queueClass,
+        int candidateLimit)
+    {
+        string[] statements = [ResultReadyCandidatesSql, ExpiredLeaseCandidatesSql, QueuedCandidatesSql];
+        for (var statement = 0; statement < statements.Length; statement++)
+        {
+            if (statement == 2)
+            {
+                batch.BatchCommands.Add(new NpgsqlBatchCommand(QueuedCandidatesPlanSql));
+            }
+
+            var command = new NpgsqlBatchCommand(statements[statement]);
             command.Parameters.AddWithValue("queue_class", queueClass);
-            // Each query may surface one row for a fairness key already selected
-            // by an earlier status class. Oversample only by that bounded set.
-            command.Parameters.AddWithValue(
-                "candidate_limit",
-                limit + selectedFairnessKeys.Count);
+            command.Parameters.AddWithValue("candidate_limit", candidateLimit);
             command.Parameters.AddWithValue(
                 "enforce_instance_cap",
                 queueClass == WorkflowJobClasses.Activity);
             command.Parameters.AddWithValue("max_per_instance", request.MaxPerInstance);
-            // EVENT-04G: a Worker with no share slot left leaves the share jobs of split
-            // signal broadcasts out before the ranking, so a family's other jobs are not
-            // held behind a share job it would skip.
             command.Parameters.AddWithValue("signal_shares_allowed", request.MaxSignalShareCount > 0);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (statement == 2)
+            {
+                command.Parameters.AddWithValue(
+                    "frontier_limit",
+                    (int)Math.Min(int.MaxValue, Math.Max(MinimumFrontierSize, 8L * candidateLimit)));
+            }
+
+            batch.BatchCommands.Add(command);
+            if (statement == 2)
+            {
+                batch.BatchCommands.Add(new NpgsqlBatchCommand(QueuedCandidatesPlanRestoreSql));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads the three result sets of one class's candidate statements, in their order. The reader
+    /// steps over the two settings around the statement for queued jobs, which return no rows.
+    /// </summary>
+    private static async Task ReadCandidatesAsync(
+        NpgsqlDataReader reader,
+        List<Candidate> candidates,
+        CancellationToken cancellationToken)
+    {
+        for (var statement = 0; statement < 3; statement++)
+        {
+            if (statement > 0)
+            {
+                await reader.NextResultAsync(cancellationToken);
+            }
+
             while (await reader.ReadAsync(cancellationToken))
             {
                 candidates.Add(new Candidate(
@@ -2713,199 +3004,187 @@ public sealed class WorkflowJobRepository(
                     reader.GetBoolean(6)));
             }
         }
+    }
 
-        var distinctCandidates = candidates
-            .Where(candidate => !selectedFairnessKeys.Contains(candidate.FairnessKey))
-            .GroupBy(candidate => candidate.FairnessKey, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .Take(limit)
-            .ToList();
-        var instanceIds = queueClass == WorkflowJobClasses.Activity
-            ? distinctCandidates
-            .Where(candidate => candidate.InstanceId is not null)
-            .Select(candidate => candidate.InstanceId!.Value)
-            .Distinct()
-            .Order()
-            .ToArray()
-            : [];
-
-        foreach (var instanceId in instanceIds)
-        {
-            await using var advisory = new NpgsqlCommand(
-                "SELECT pg_advisory_xact_lock(@instance_id)",
-                connection,
-                transaction);
-            advisory.Parameters.AddWithValue("instance_id", instanceId);
-            await advisory.ExecuteNonQueryAsync(cancellationToken);
-        }
-
+    /// <summary>
+    /// Chooses the jobs a round leases, in lease order: while the Worker runs fewer activity jobs
+    /// than it guarantees, up to <paramref name="activityFirst"/> activity jobs; then control jobs;
+    /// then activity jobs for the slots that are left. One job for each fairness key over both
+    /// classes, and share jobs inside their allowance. A candidate that the allowance leaves out is
+    /// not replaced in this round; the next round fills its slot.
+    /// </summary>
+    private static List<ChosenCandidate> ChooseLeaseCandidates(
+        WorkflowJobLeaseRequest request,
+        LeaseCandidates candidates,
+        int activityLimit,
+        int activityFirst)
+    {
+        var chosen = new List<ChosenCandidate>(request.MaxCount);
+        var chosenKeys = new HashSet<string>(StringComparer.Ordinal);
+        var consideredFirst = new HashSet<string>(StringComparer.Ordinal);
         var signalShares = 0;
-        foreach (var candidate in distinctCandidates)
+        var activityChosen = 0;
+
+        void Choose(List<Candidate> list, string queueClass, int limit, bool first)
         {
-            // The allowance counts only the share jobs of split broadcasts; every other job,
-            // a small broadcast's delivery job included, is leased as before.
-            if (candidate.IsSignalShare && signalShares >= request.MaxSignalShareCount)
+            if (limit <= 0)
             {
-                continue;
+                return;
             }
 
-            if (queueClass == WorkflowJobClasses.Activity
-                && candidate.InstanceId is not null)
+            // The activity jobs taken first were looked at once: one that the share allowance left
+            // out is not looked at again in this round.
+            var distinct = list
+                .Where(candidate => !chosenKeys.Contains(candidate.FairnessKey)
+                                    && (queueClass != WorkflowJobClasses.Activity
+                                        || !consideredFirst.Contains(candidate.FairnessKey)))
+                .GroupBy(candidate => candidate.FairnessKey, StringComparer.Ordinal)
+                .Select(group => group.First())
+                .Take(limit)
+                .ToList();
+            foreach (var candidate in distinct)
             {
-                await using var countCommand = new NpgsqlCommand(
-                    """
-                    SELECT count(*)
-                    FROM flowbit.workflow_jobs
-                    WHERE "InstanceId" = @instance_id
-                      AND "QueueClass" = 'activity'
-                      AND "Status" IN ('running', 'resultReady')
-                      AND "LeaseExpiresAt" > clock_timestamp()
-                    """,
-                    connection,
-                    transaction);
-                countCommand.Parameters.AddWithValue("instance_id", candidate.InstanceId.Value);
-                var active = Convert.ToInt32(
-                    await countCommand.ExecuteScalarAsync(cancellationToken),
-                    System.Globalization.CultureInfo.InvariantCulture);
-                if (active >= request.MaxPerInstance)
+                if (first)
+                {
+                    consideredFirst.Add(candidate.FairnessKey);
+                }
+
+                // The allowance counts only the share jobs of split broadcasts; every other job,
+                // a small broadcast's delivery job included, is leased as before.
+                if (candidate.IsSignalShare && signalShares >= request.MaxSignalShareCount)
                 {
                     continue;
                 }
+
+                chosen.Add(new ChosenCandidate(candidate, queueClass, Guid.NewGuid()));
+                chosenKeys.Add(candidate.FairnessKey);
+                if (candidate.IsSignalShare)
+                {
+                    signalShares++;
+                }
+
+                if (queueClass == WorkflowJobClasses.Activity)
+                {
+                    activityChosen++;
+                }
             }
+        }
+
+        Choose(candidates.Activity, WorkflowJobClasses.Activity, activityFirst, first: true);
+        Choose(candidates.Control, WorkflowJobClasses.Control, request.MaxCount - chosen.Count, first: false);
+        Choose(
+            candidates.Activity,
+            WorkflowJobClasses.Activity,
+            Math.Min(request.MaxCount - chosen.Count, activityLimit - activityChosen),
+            first: false);
+        return chosen;
+    }
+
+    /// <summary>
+    /// A round's second batch: the advisory locks of the chosen activity jobs' instances in
+    /// ascending id, then each job's lease update and attempt row. Returns the jobs that the
+    /// updates took, in lease order.
+    /// </summary>
+    private static async Task<List<LeasedIdentity>> LeaseChosenAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        WorkflowJobLeaseRequest request,
+        List<ChosenCandidate> chosen,
+        CancellationToken cancellationToken)
+    {
+        var selected = new List<LeasedIdentity>(chosen.Count);
+        if (chosen.Count == 0)
+        {
+            return selected;
+        }
+
+        var instanceIds = chosen
+            .Where(item => item.QueueClass == WorkflowJobClasses.Activity && item.Candidate.InstanceId is not null)
+            .Select(item => item.Candidate.InstanceId!.Value)
+            .Distinct()
+            .Order()
+            .ToArray();
+
+        await using var batch = new NpgsqlBatch(connection, transaction);
+        foreach (var instanceId in instanceIds)
+        {
+            var advisory = new NpgsqlBatchCommand("SELECT pg_advisory_xact_lock(@instance_id)");
+            advisory.Parameters.AddWithValue("instance_id", instanceId);
+            batch.BatchCommands.Add(advisory);
+        }
+
+        foreach (var item in chosen)
+        {
+            var candidate = item.Candidate;
+            var capped = item.QueueClass == WorkflowJobClasses.Activity && candidate.InstanceId is not null;
+            var lease = new NpgsqlBatchCommand(
+                capped
+                    ? LeaseJobSql + LeaseJobInstanceCapSql + LeaseJobReturningSql
+                    : LeaseJobSql + LeaseJobReturningSql);
+            lease.Parameters.AddWithValue("worker_id", request.WorkerId);
+            lease.Parameters.AddWithValue("lease_token", item.LeaseToken);
+            lease.Parameters.AddWithValue("lease_duration", request.LeaseDuration);
+            lease.Parameters.AddWithValue("job_id", candidate.JobId);
+            if (capped)
+            {
+                lease.Parameters.AddWithValue("instance_id", candidate.InstanceId!.Value);
+                lease.Parameters.AddWithValue("max_per_instance", request.MaxPerInstance);
+            }
+
+            batch.BatchCommands.Add(lease);
 
             if (candidate.Status == WorkflowJobStatuses.Running)
             {
-                await using var expire = new NpgsqlCommand(
-                    """
-                    UPDATE flowbit.workflow_job_attempts
-                    SET "Status" = 'leaseLost',
-                        "FinishedAt" = clock_timestamp(),
-                        "FailureCode" = 'leaseExpired',
-                        "FailureDescription" = 'Worker lease expired before the attempt finalized.'
-                    WHERE "JobId" = @job_id
-                      AND "AttemptNumber" = @attempt_number
-                      AND "Status" IN ('running', 'resultReady')
-                    """,
-                    connection,
-                    transaction);
+                var expire = new NpgsqlBatchCommand(ExpireLostAttemptSql);
                 expire.Parameters.AddWithValue("job_id", candidate.JobId);
+                expire.Parameters.AddWithValue("lease_token", item.LeaseToken);
                 expire.Parameters.AddWithValue("attempt_number", candidate.AttemptCount);
-                await expire.ExecuteNonQueryAsync(cancellationToken);
+                batch.BatchCommands.Add(expire);
             }
 
-            var leaseToken = Guid.NewGuid();
-            var lease = await LeaseOneAsync(
-                connection,
-                transaction,
-                candidate,
-                request,
-                leaseToken,
-                cancellationToken);
-            if (lease is null)
-            {
-                continue;
-            }
-
-            selected.Add(new LeasedIdentity(
-                candidate.JobId,
-                leaseToken,
-                lease.LeaseGeneration,
-                lease.AttemptNumber));
-            selectedFairnessKeys.Add(candidate.FairnessKey);
-            if (candidate.IsSignalShare)
-            {
-                signalShares++;
-            }
-            if (selected.Count >= request.MaxCount)
-            {
-                break;
-            }
+            var attempt = new NpgsqlBatchCommand(
+                candidate.Status == WorkflowJobStatuses.ResultReady
+                    ? RecoverResultAttemptSql
+                    : InsertAttemptSql);
+            attempt.Parameters.AddWithValue("job_id", candidate.JobId);
+            attempt.Parameters.AddWithValue("lease_token", item.LeaseToken);
+            batch.BatchCommands.Add(attempt);
         }
-    }
 
-    private static async Task<LeaseOutcome?> LeaseOneAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Candidate candidate,
-        WorkflowJobLeaseRequest request,
-        Guid leaseToken,
-        CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand(
-            """
-            UPDATE flowbit.workflow_jobs
-            SET "Status" = CASE WHEN "Status" = 'resultReady' THEN 'resultReady' ELSE 'running' END,
-                "AttemptCount" = CASE
-                    WHEN "Status" = 'resultReady' THEN "AttemptCount"
-                    ELSE "AttemptCount" + 1
-                END,
-                "WorkerId" = @worker_id,
-                "LeaseToken" = @lease_token,
-                "LeaseGeneration" = "LeaseGeneration" + 1,
-                "LeaseExpiresAt" = clock_timestamp() + @lease_duration,
-                "HeartbeatAt" = clock_timestamp(),
-                "StartedAt" = COALESCE("StartedAt", clock_timestamp()),
-                "UpdatedAt" = clock_timestamp()
-            WHERE "Id" = @job_id
-              AND (
-                    ("Status" IN ('queued', 'retry') AND "AttemptCount" < "MaxAttempts")
-                 OR ("Status" = 'running' AND "LeaseExpiresAt" <= clock_timestamp()
-                     AND "AttemptCount" < "MaxAttempts")
-                 OR ("Status" = 'resultReady' AND "LeaseExpiresAt" <= clock_timestamp())
-              )
-            RETURNING "LeaseGeneration", "Status", "AttemptCount"
-            """,
-            connection,
-            transaction);
-        command.Parameters.AddWithValue("worker_id", request.WorkerId);
-        command.Parameters.AddWithValue("lease_token", leaseToken);
-        command.Parameters.AddWithValue("lease_duration", request.LeaseDuration);
-        command.Parameters.AddWithValue("job_id", candidate.JobId);
-
-        long generation;
-        string status;
-        int attemptNumber;
-        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        // Only the lease updates return three columns: the job, its new generation, and its attempt
+        // number. A lease update that did not take its job returns no row. The rows are matched by
+        // job id, so the result does not depend on which statements the reader steps over.
+        var taken = new Dictionary<long, (long Generation, int Attempt)>(chosen.Count);
+        await using (var reader = await batch.ExecuteReaderAsync(cancellationToken))
         {
-            if (!await reader.ReadAsync(cancellationToken))
+            do
             {
-                return null;
+                if (reader.FieldCount != 3)
+                {
+                    continue;
+                }
+
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    taken[reader.GetInt64(0)] = (reader.GetInt64(1), reader.GetInt32(2));
+                }
             }
-            generation = reader.GetInt64(0);
-            status = reader.GetString(1);
-            attemptNumber = reader.GetInt32(2);
+            while (await reader.NextResultAsync(cancellationToken));
         }
 
-        var isResultRecovery = candidate.Status == WorkflowJobStatuses.ResultReady;
-        await using var attempt = new NpgsqlCommand(
-            isResultRecovery
-                ? """
-                  UPDATE flowbit.workflow_job_attempts
-                  SET "Status" = 'resultReady',
-                      "WorkerId" = @worker_id,
-                      "LeaseGeneration" = @lease_generation
-                  WHERE "JobId" = @job_id
-                    AND "AttemptNumber" = @attempt_number
-                  """
-                : """
-                  INSERT INTO flowbit.workflow_job_attempts
-                      ("JobId", "AttemptNumber", "Status", "WorkerId", "LeaseGeneration", "StartedAt")
-                  VALUES
-                      (@job_id, @attempt_number, @status, @worker_id, @lease_generation, clock_timestamp())
-                  """,
-            connection,
-            transaction);
-        attempt.Parameters.AddWithValue("job_id", candidate.JobId);
-        attempt.Parameters.AddWithValue("attempt_number", attemptNumber);
-        attempt.Parameters.AddWithValue(
-            "status",
-            status == WorkflowJobStatuses.ResultReady
-                ? WorkflowJobAttemptStatuses.ResultReady
-                : WorkflowJobAttemptStatuses.Running);
-        attempt.Parameters.AddWithValue("worker_id", request.WorkerId);
-        attempt.Parameters.AddWithValue("lease_generation", generation);
-        await attempt.ExecuteNonQueryAsync(cancellationToken);
-        return new LeaseOutcome(generation, attemptNumber);
+        foreach (var item in chosen)
+        {
+            if (taken.TryGetValue(item.Candidate.JobId, out var lease))
+            {
+                selected.Add(new LeasedIdentity(
+                    item.Candidate.JobId,
+                    item.LeaseToken,
+                    lease.Generation,
+                    lease.Attempt));
+            }
+        }
+
+        return selected;
     }
 
     private async Task<WorkflowJobEntity?> FindFencedTrackedAsync(
@@ -2933,6 +3212,30 @@ public sealed class WorkflowJobRepository(
                 """)
             .SingleOrDefaultAsync(cancellationToken);
         return job is not null && statuses.Contains(job.Status) ? job : null;
+    }
+
+    // Saves a change of a leased job's state in the transaction that locked the job's row
+    // (FindFencedTrackedAsync), without EF's automatic savepoint. Inside a savepoint the update
+    // runs under a subtransaction id, so the row version it replaces gets a multixact as its
+    // xmax: the lock and the update belong to different transaction ids. PostgreSQL never marks
+    // the index entry of such a version dead during a scan, so the round's statements for expired
+    // leases, and its busy set, read the entry of every job that left 'running' again and again
+    // until workflow_jobs is vacuumed (PERF-01 phase 4). Every caller lets a failed save end its
+    // transaction, so the savepoint protected nothing here. A save that catches an error and goes
+    // on in the same transaction, as the enqueue's does, needs its savepoint and keeps it.
+    private async Task SaveInLockingTransactionAsync(CancellationToken cancellationToken)
+    {
+        var database = dbContext.Database;
+        var savepoints = database.AutoSavepointsEnabled;
+        database.AutoSavepointsEnabled = false;
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+        finally
+        {
+            database.AutoSavepointsEnabled = savepoints;
+        }
     }
 
     private Task<WorkflowJobAttemptEntity?> GetCurrentAttemptAsync(
@@ -3215,5 +3518,12 @@ public sealed class WorkflowJobRepository(
         long LeaseGeneration,
         int AttemptNumber);
 
-    private sealed record LeaseOutcome(long LeaseGeneration, int AttemptNumber);
+    /// <summary>What a round's first batch read; each class's list is in the order a round leases from.</summary>
+    private sealed record LeaseCandidates(
+        List<long> ExhaustedLeaseIds,
+        List<Candidate> Control,
+        List<Candidate> Activity);
+
+    /// <summary>A candidate a round chose, with the lease token the round gives it.</summary>
+    private sealed record ChosenCandidate(Candidate Candidate, string QueueClass, Guid LeaseToken);
 }

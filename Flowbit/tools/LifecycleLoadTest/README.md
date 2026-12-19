@@ -267,9 +267,24 @@ docker rm -f flowbit-load-pg
   finished during the run by kind and queue. Timer firings run on the `control`
   queue; script and service tasks run by the Worker and signal deliveries run on
   the `activity` queue. **start** is how long after its due time each job began:
-  when it grows, the Worker is behind, and activity jobs fall behind first. The
-  Worker's `MaxConcurrency` and `ActivityConcurrency` settings set how many jobs
-  it runs at once.
+  when it grows, the Worker is behind. The Worker's `MaxConcurrency`,
+  `ActivityConcurrency`, and `GuaranteedActivityConcurrency` settings set how
+  many jobs of each queue it runs at once; see
+  [sizing the Worker's slots](../../../docs/deployment.md#sizing-the-workers-slots).
+- **The Worker's queue.** With `--database`, the tool also samples the job queue
+  once a second: the due and the running jobs of each queue, on average and at
+  most; the share of samples in which every slot ran a job (`--worker-slots`
+  gives the slots of all Workers together, 8 by default); and how often an
+  activity job was due while none ran. A second line gives the same for the time
+  in which new work started, the first `--duration` seconds. A Worker that leaves
+  slots empty while jobs are due is slow to lease, not short of slots.
+- **Lease rounds.** With `--worker-metrics <url>`, the tool reads the Workers'
+  `/metrics` before and after the run and reports their lease rounds: how many
+  ran, how long one took on average, the share of the run spent inside a round,
+  the jobs leased in a round, and the rounds that leased nothing; then how long
+  a job ran, the slots that were busy on average, and how long jobs of each
+  queue waited after their due time. A Worker runs one round at a time, so the
+  time of a round bounds how fast it can fill its slots.
 - **Database.** The database line reports bytes and instances added during the
   run and PostgreSQL transactions per HTTP request; every statement that runs
   outside an explicit transaction counts as one. Its figures include any other
@@ -285,6 +300,53 @@ docker rm -f flowbit-load-pg
 
 To compare two builds, publish both to the same disk and alternate their runs:
 a few percent can come from where the binaries live rather than from the code.
+
+### The Worker under a backlog
+
+To see how a Worker shares its slots, give it more timers than it can fire on
+time and read the queue sample, the lease rounds, and the delays. On the
+reference machine 300 timer users are near one Worker's limit and 600 are past
+it:
+
+```powershell
+$db = 'Host=127.0.0.1;Port=55447;Database=flowbit_load;Username=flowbit;Password=load-test-only'
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --users 0 --timer-users 300 --signal-users 8 --duration 180 --database $db --worker-metrics http://127.0.0.1:8081
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --users 0 --timer-users 600 --signal-users 8 --duration 180 --database $db --worker-metrics http://127.0.0.1:8081
+```
+
+```bash
+db='Host=127.0.0.1;Port=55447;Database=flowbit_load;Username=flowbit;Password=load-test-only'
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --users 0 --timer-users 300 --signal-users 8 --duration 180 --database "$db" --worker-metrics http://127.0.0.1:8081
+dotnet run -c Release --project ./Flowbit/tools/LifecycleLoadTest -- --users 0 --timer-users 600 --signal-users 8 --duration 180 --database "$db" --worker-metrics http://127.0.0.1:8081
+```
+
+Start the Worker with `--FlowbitWorker:GuaranteedActivityConcurrency 0` to
+compare with timers always first. The timer cases start in waves, so wait
+between runs until no job is due, or the next run begins inside the last one's
+backlog.
+
+[`sql/lease-ranking.sql`](sql/lease-ranking.sql) times the statement a lease
+round ranks queued jobs with, over due jobs that it generates in a transaction
+and rolls back. Run it with no Worker running, on a database that holds
+instances, such as one a load run has used. `n` is the number of due jobs,
+`keys` the instances they are spread over, `head` the due jobs of one instance
+placed ahead of all others, and `class` the queue:
+
+```powershell
+Get-Content ./Flowbit/tools/LifecycleLoadTest/sql/lease-ranking.sql | docker exec -i flowbit-load-pg psql -U flowbit -d flowbit_load -v n=30000 -v keys=100000 -v head=0 -v class=control
+```
+
+```bash
+docker exec -i flowbit-load-pg psql -U flowbit -d flowbit_load -v n=30000 -v keys=100000 -v head=0 -v class=control < Flowbit/tools/LifecycleLoadTest/sql/lease-ranking.sql
+```
+
+It prints three timings and the plan. The time should not grow with `n`, unless
+`head` is larger than 64: one instance with more due jobs at the head of the
+queue than a round's first read holds makes the statement rank every due job.
+The script keeps one generic plan, as the Worker's prepared statement may, and
+turns sorting off, as the Worker does for this statement. Run it on a database
+that has had backlogs: the queue's indexes keep the pages a backlog filled, and
+that is when PostgreSQL's choice of index matters.
 
 ## REST service tasks and webhooks
 
@@ -734,7 +796,10 @@ job already keeps busy cannot deliver faster with more.
 --webhook-backlog      Build the backlog first: run the cases against a Worker whose delivery is off,
                        wait until fanout has created every delivery, then wait while the Worker is
                        restarted with delivery on, and report the delivery window alone; needs --database
---worker-metrics <url[,url]> Worker /metrics addresses to read once a second while deliveries arrive
+--worker-metrics <url[,url]> Worker /metrics addresses: read once a second while webhook deliveries
+                       arrive, and before and after every run for the Workers' lease rounds
+--worker-slots <n>     The slots of all Workers together (default: 8), for the share of queue
+                       samples in which every slot ran a job; needs --database
 --mi-commit <n>        Only measure the commits of an n-child multi-instance task (at most 1,000), with
                        no Worker running, and exit; needs --database and --stub
 --mi-subscriptions <a,b> Active subscriptions for each setting of --mi-commit (default: 0,1,100)
