@@ -700,6 +700,26 @@ Storage follows the hybrid design:
   - **Telemetry.** `flowbit.worker.queue.lag` carries a `queue` tag, and `/metrics`
     exports the lag and the runnable depth of each class and
     `flowbit_worker_acquisition_empty_total`; share jobs stay out of every lag series.
+- **Statements for each transition (PERF-01 phase 5).** Two tests guard what a
+  transition sends and writes; the phase's later steps change the engine's transaction
+  code behind them.
+  - **Budgets.** `PurchaseRequestBudgetTests` sends the load test's purchase request,
+    plain and with the board vote, and holds each request to its connections taken from
+    the pool and its round trips (`DatabaseRoundTripCounter`: EF commands, savepoint
+    statements, commits, rollbacks). A change that needs more must raise the budget in
+    the same commit; a change that needs less lowers it to what it reached.
+  - **Characterization.** `TransitionCharacterizationTests` runs 54 scenarios, each in a
+    database cloned from a migrated template, through an API host whose Worker jobs the
+    test leases one at a time (`CharacterizationRun`), and compares every response and
+    every row with its record under `Flowbit.Tests/Characterization/`. Ids stay as they
+    are, times and byte counts of stored JSON become `<time>` and `<size>`, and uuids
+    their order of first appearance. Each scenario
+    asserts the case it is named for. A difference means a transition wrote something
+    else. Record again (`FLOWBIT_RECORD_CHARACTERIZATION=1`) only for an intended change
+    of what transitions write, review the diff as that change, and never edit a record by
+    hand. Scenario definitions get ids from `900000000 + number * 1000`, because
+    `GatewayTopologyCache` and `TimerExpressionPlanCache` are static and keyed by the
+    definition id alone; give a new scenario a number of its own.
 
 - Workflow definitions are immutable/versioned JSONB snapshots in
   `workflow_definitions`. Each row also carries `WorkflowKey`, an indexed string

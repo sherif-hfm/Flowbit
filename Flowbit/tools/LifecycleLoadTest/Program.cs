@@ -1592,6 +1592,19 @@ void PrintSummary()
             (api.Stats.Requests > 0 ? $" ({(double)transactions / api.Stats.Requests:F1} per HTTP request)" : "") +
             $", {after.Deadlocks - before.Deadlocks} deadlocks, {after.Rollbacks - before.Rollbacks:N0} rollbacks");
         Console.WriteLine($"  Database clock minus this machine's clock: {before.ClockSkew.TotalMilliseconds:F0} ms");
+        if (before.Statements is long statementsBefore && after.Statements is long statementsAfter)
+        {
+            // pg_stat_statements counts every statement of the database, other clients' and this tool's
+            // sampling included, and misses SAVEPOINT and RELEASE once Npgsql has prepared them.
+            var statements = statementsAfter - statementsBefore;
+            var purchase = scenarios.SingleOrDefault(s => s.Name == "purchase");
+            var purchaseOnly = purchase is { Completed: > 0 } && broadcast is null
+                && scenarios.All(s => s == purchase || s.Users == 0);
+            Console.WriteLine($"  Statements: {statements:N0}" +
+                (purchaseOnly ? $" ({(double)statements / purchase!.Completed:F0} per purchase request)" : "") +
+                (api.Stats.Requests > 0 ? $", {(double)statements / api.Stats.Requests:F1} per HTTP request" : "") +
+                "; prepared SAVEPOINT and RELEASE statements are not among them");
+        }
     }
 
     if (sampler is { Samples: > 0 })
@@ -2318,7 +2331,16 @@ sealed class Stats(int apis)
 
 sealed record DatabaseSnapshot(long Bytes, long Instances, long Transactions, long Rollbacks, long Deadlocks, DateTime Now, TimeSpan ClockSkew)
 {
+    /// <summary>Statements run in the database so far, from pg_stat_statements; null when it is not installed.</summary>
+    public long? Statements { get; init; }
+
     public static async Task<DatabaseSnapshot> ReadAsync(string connectionString)
+    {
+        var statements = await StatementCounter.ReadAsync(connectionString);
+        return await ReadCountersAsync(connectionString) with { Statements = statements };
+    }
+
+    private static async Task<DatabaseSnapshot> ReadCountersAsync(string connectionString)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();

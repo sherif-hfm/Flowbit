@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | In progress since 2026-12-07: phases 1, 2, and 3 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07), [phase 2 results](#phase-2-results-2026-12-09), and [phase 3 results](#phase-3-results-2026-12-12). Phase 3's measurements found that inboxes slow down between vacuums of `user_tasks`; a migration now has autovacuum vacuum the table sooner, see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). Phase 4 was planned on 2026-12-18 from its [evidence](#phase-4-evidence-2026-12-18) and agreed by the user the same day, then implemented on 2026-12-18 and 19 and measured on 2026-12-19, see [phase 4 results](#phase-4-results-2026-12-18); phases 5 and 6 are planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
+| Status | In progress since 2026-12-07: phases 1, 2, and 3 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07), [phase 2 results](#phase-2-results-2026-12-09), and [phase 3 results](#phase-3-results-2026-12-12). Phase 3's measurements found that inboxes slow down between vacuums of `user_tasks`; a migration now has autovacuum vacuum the table sooner, see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). Phase 4 was planned on 2026-12-18 from its [evidence](#phase-4-evidence-2026-12-18) and agreed by the user the same day, then implemented on 2026-12-18 and 19 and measured on 2026-12-19, see [phase 4 results](#phase-4-results-2026-12-18). Phase 5 was planned on 2026-12-20 from its [evidence](#phase-5-evidence-2026-12-20) and agreed by the user the same day, with all three decisions as proposed; its steps 1 and 2, the measures and the characterization, were implemented the same day, see [phase 5 steps 1 and 2](#phase-5-steps-1-and-2-2026-12-20). Phase 6 is planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
 | Category | Performance and capacity |
 | Effort | L for all six phases; the first release is S, then M to L, then M |
 | Priority | Not ranked |
@@ -22,7 +22,7 @@ Keep a deployment fast as its data grows, then raise how much work it carries, i
 5. Run fewer database statements for each transition.
 6. Store less for each completed instance.
 
-The first release is phases 1 to 3, and all three are implemented, as [status by part](#status-by-part) says. Each later phase is planned and released on its own; [phase 4](#phase-4-the-workers-job-picking-effort-m-no-migration) is implemented and measured: a Worker's rounds take half as long, and a share of its slots keeps scripts, service calls, and signal deliveries from waiting behind every timer. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
+The first release is phases 1 to 3, and all three are implemented, as [status by part](#status-by-part) says. Each later phase is planned and released on its own; [phase 4](#phase-4-the-workers-job-picking-effort-m-no-migration) is implemented and measured: a Worker's rounds take half as long, and a share of its slots keeps scripts, service calls, and signal deliveries from waiting behind every timer. [Phase 5](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration) is planned and agreed, and its first two steps, which change no product code, are implemented: its evidence shows that a purchase request spends most of its time on 541 round trips to the database, and the plan removes about a third of them. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
 
 ## Why it adds value
 
@@ -104,7 +104,15 @@ All phases:
   - [x] Added: with two Workers under the same load no job completes twice and every case completes. Met with 600 timer users: no job completed twice, none was left unfinished, no incident opened, and all 2,178 timer and 32 signal cases completed.
   - [x] Added: 8 purchase-request users alone complete as many requests per second as before the phase, within 3%, in three runs of each build in alternation. Met: 4.93, 4.95, and 5.06 per second against 4.98, 4.91, and 4.94, a mean 0.7% higher.
   - [x] Added: the deployment guide says how to size `MaxConcurrency`, `ActivityConcurrency`, and the new option from the Worker's own series, and [capacity planning](../deployment.md#capacity-planning) records the new figures. Met: [sizing the Worker's slots](../deployment.md#sizing-the-workers-slots) and [the Worker's job picking](../deployment.md#the-workers-job-picking).
-- **Fewer statements for each transition** (phase 5). Target: at most 550 statements for one purchase request, 40% fewer than 908, with every change measured by the statement profile.
+- **Fewer statements for each transition** ([phase 5](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration), planned and agreed on 2026-12-20; steps 1 and 2 implemented the same day). Its criteria are measured on a small database with one API, on the machine and by the method of the [phase 5 evidence](#phase-5-evidence-2026-12-20), which gives today's figures. The first is the outline's target, stated again; the others were added with the plan. The user agreed on 2026-12-20 that the phase goes as far as its plan. The figures are estimates from one trace and one set of runs, and the phase's results may revise them.
+  - [ ] In the profile of 300 purchase requests at 8 users, one purchase request runs at most 700 statements by PostgreSQL's count. Today it runs 1,639, and about 62 savepoint statements that the count misses. The outline's 550 was set when a connection reset was one statement and left about 530 for everything else; a reset is seven statements since phase 1, and 700 leaves about 540.
+  - [ ] Added: a plain purchase request by one user makes at most 350 round trips to the database, against 541, and takes one connection from the pool for each HTTP request, 23 against 133. A test pins both for each kind of request.
+  - [ ] Added: 8 users complete at least 6.2 purchase requests a second, 15% above today's 5.41, 5.39, and 5.33, in three runs of each build in alternation.
+  - [ ] Added: every transition writes what it writes today. A test replays recorded scenarios and compares the rows of every table an instance owns, their order within a table, the jobs and subscriptions, the captured lifecycle events, and the responses. The plan lists its scenarios.
+  - [ ] Added: no skipped statement had work to do. The full suite and both browser suites pass with every skip still running its statement and failing when it changes a row.
+  - [ ] Added: after a task action, the new versions of its task, token, and instance rows are written under the transaction's own id, so none of their old versions carries a multixact. Today 192 of 193 did. The three saves that go on after a duplicate still do.
+  - [ ] Added: the neighbours hold. With 300 timer users and 8 signal users one Worker finishes as many jobs a second as before, within 3%, and no wait is longer. 132 users starting at once complete without a `53300` error and with a start request no slower at p95. No read probe on the open-task and the combined database is slower. Two APIs and two Workers complete every case with no deadlock and no job done twice.
+  - [ ] Added: the deployment guide says that a request holds one connection and how to size the pool for it, and [capacity planning](../deployment.md#capacity-planning) records the new figures.
 - **Smaller rows** (phase 6). Target: a completed purchase request adds at most 35 KB.
 - **What retention keeps.** Not planned. Retention may remove about 22 of the combined database's 49 GB; the [phase 3 evidence](#phase-3-evidence-2026-12-11) lists what stays whatever the policy. Removing a finished instance entirely would need its own item.
 - **Remaining evidence.** Scaling with PostgreSQL on its own server, a long run at half the saturation rate, the cause of the stalls, and data more varied than nine copies of one run.
@@ -710,6 +718,139 @@ Measured on 2026-12-18 on `perf_p4`, on the machine, in the container, and by th
 - **With 300 users and beside REST calls, activity jobs wait less and timers more.** Scripts began within 2.6 seconds at p95, against 5.8, and signal cases completed at 1.34–1.40 a second, against 1.13; REST cases at 2.02–2.25, against 1.77–1.88. Timer jobs began within 1.5–4.2 seconds at p95, against 1.0–1.7, because three slots keep running activity jobs during a wave of timers, as the share runs above showed.
 - **Slots still wait for rounds.** With 600 users 5.9–6.0 of the 8 slots ran a job on average, against the 7 the plan estimated: a round still takes 22 ms on a machine this busy, and the round trips, not PostgreSQL's time for the statements, are most of it.
 
+### Phase 5 evidence (2026-12-20)
+
+Measured at commit `6419f6a`, the build with phases 1 to 4, on a new database, `perf_p5`, in the same PostgreSQL 17 container as before (Docker Desktop, `--shm-size=1g`, `pg_stat_statements`). One API with a pool of 60 and the default connection settings, and the load tool, ran on the same machine with 4 processors. No Worker ran beside the purchase requests, so their statements are the API's and the triggers'. No product code changed.
+
+- **How it was measured.**
+  - **The profile.** 300 purchase requests at 8 users after 500 warm-up requests, 20% of them with the board vote, with `pg_stat_statements` reset before: 6,780 HTTP requests at 5.28 purchase requests a second.
+  - **The trace.** One user and one request at a time, after 6 warm-up requests, with EF's command, connection, and transaction events logged by the API, so each HTTP request's database work can be counted. Traced once without the board vote, a *plain* request, and once with it.
+  - **The server's log.** The same single-user requests with `log_statement = all`, to see what the statistics leave out.
+  - **The rates.** Three 3-minute runs at 8 users, with the processor time of each process, and 15,000 round trips of `SELECT 1` on one connection beside a fourth run.
+- **Words.** A *round trip* is one exchange with PostgreSQL: an EF command, which may carry several statements, a savepoint statement, or a commit. A *connection taken* is one rent from the pool; Npgsql sends seven reset statements with the first command after each.
+
+**One purchase request in the profile,** beside the [profile of 2026-11-25](#statements-for-one-purchase-request):
+
+| Statements | 2026-11-25 | 2026-12-20 | Share of execution time |
+| --- | ---: | ---: | ---: |
+| All that PostgreSQL counts | 908 | 1,639 | 100% |
+| Connection resets | 223, one `DISCARD ALL` each | 1,012, seven statements 144.6 times | 5.3% |
+| `SELECT` and `WITH` from the application | 392 | 393 | 36% |
+| `UPDATE` | 95 | 95 | 27% |
+| `INSERT` | 81 | 81 | 31% |
+| `BEGIN` and `COMMIT` | 32 | 44 | under 1% |
+| A check that the capture triggers run at commit | Not listed | 13 | under 1% |
+| `SAVEPOINT` and `RELEASE` | 62 | 0 counted, about 62 sent | Not counted |
+
+PostgreSQL executed these statements for 30.9 seconds, 103 ms for each purchase request.
+
+**The rates.** 5.41, 5.39, and 5.33 purchase requests a second, with no failure, deadlock, or rollback; the slowest request of each run took 0.67, 1.10, and 0.84 seconds. One user spends 1.48 seconds on a purchase request.
+
+| Measure | Three runs |
+| --- | --- |
+| API, in processors, and for one purchase request | 1.19, 1.16, 1.13; 0.22 s |
+| PostgreSQL | 1.25, 1.27, 1.20; 0.23–0.24 s |
+| Docker's network backend | 0.41, 0.41, 0.40; 0.08 s |
+| Machine busy, of its 4 processors | 97%, 96%, 94% |
+| PostgreSQL's sessions, sampled each second | 9 connected; 4.6–4.8 idle inside a transaction; 1.5–2.0 running a statement |
+| Round trip of `SELECT 1`, idle | 0.77 ms at the median, 0.83 ms on average |
+| The same beside 8 purchase users | 1.45 ms at the median, 1.76 ms on average, 3.9 ms at p95 |
+
+**The trace of a plain purchase request,** 21 HTTP requests. Round trips are commands, two for each savepoint, and one for each commit:
+
+| Request | Times | Connections taken | Commands | Savepoints | Round trips |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Start, `POST /api/instances` | 1 | 9 | 46 | 7 | 61 |
+| Inbox search | 8 | 4 each | 5 each | 0 | 6 each |
+| A task's available flows, `GET` | 4 | 11 each | 11 each | 0 | 11 each |
+| A task action, `POST …/flows/{flowId}` | 4 | 7 each | 88, 57, 76, 46 | 9, 2, 7, 3 | 108, 63, 92, 54 |
+| Claim | 1 | 12 | 26 | 1 | 29 |
+| Task-management search | 1 | 1 | 7 | 0 | 8 |
+| Assign | 1 | 3 | 12 | 1 | 15 |
+| Instance detail, `GET` | 1 | 1 | 15 | 0 | 16 |
+| The whole request, with the tool's two lookups of the definition | 23 | 133 | 460 | 30 | 541 |
+
+- **Statements.** PostgreSQL counted 1,522 and received 60 savepoint statements more: 1,582. Of them 931 are resets, 366 reads, 171 inserts and updates, 42 `BEGIN` and `COMMIT`, and 12 the triggers' check.
+- **With the board vote** the request is 29 HTTP requests. With the two lookups it takes 206 connections, 616 commands, 35 savepoints, 713 round trips, and 2,295 statements.
+
+**Where one task action's 108 round trips go.** The manager's **Approve**, whose routing passes three automatic steps and a parallel split into two tasks:
+
+| Part | Round trips |
+| --- | ---: |
+| Before the transaction: settings, and the task with its visit's id read twice | 5 |
+| Locks: the instance and five more statements, then the task and its visit's id | 8 |
+| Checks and reads before the write: inbox visibility, the position (instance, tokens, tasks), variables, flow summaries | 6 |
+| Savepoints, nine | 18 |
+| Bulk cancellations of timer subscriptions, conditional-boundary subscriptions, and jobs, for six token moves; one move has a timer and its job to cancel | 20 |
+| Saves: a batch for each move, and a second command for the token | 18 |
+| Reads while routing: the position, the variables, a setting, a calendar | 8 |
+| Reads after routing: tokens, the position, the tasks twice, the whole history | 8 |
+| Commit | 1 |
+| The full instance detail in a snapshot, for the acknowledgement | 16 |
+
+**Findings.**
+
+- **The application sends what it sent on 2026-11-25.** 393 reads, 95 updates, and 81 inserts for a purchase request, against 392, 95, and 81. Phases 1 to 4 changed how statements run, not how many there are. The total grew from 908 to 1,639 because Npgsql resets a connection with seven statements once statements are prepared, as phase 1 recorded.
+- **Execution is 7% of a request.** PostgreSQL executes a purchase request's statements for 103 ms of the 1.48 seconds a user spends on it. Its sessions sit idle inside a transaction more than twice as often as they run a statement. A round trip of the cheapest statement takes 1.76 ms on average beside the load, and a purchase request makes about 575, which is about one second.
+- **The machine is full.** At 8 users it is 94–97% busy. A purchase request costs the API 0.22 processor-seconds, PostgreSQL 0.23–0.24, and Docker's network backend 0.08; the load tool and the virtual machine use most of the rest. More throughput on this machine therefore needs less processor time for each request, which fewer round trips and fewer statements give in all three.
+- **The statistics miss savepoints.** `pg_stat_statements` does not count a `SAVEPOINT` or `RELEASE` that runs as a prepared statement, and Npgsql prepares both after their second use on a connection. The server's log shows them, two statements and two round trips for each save inside a transaction. The profile of 2026-11-25 counted them because nothing was prepared then.
+- **A request takes a connection for nearly every statement outside a transaction.** 133 for a plain purchase request, 6.4 for each HTTP request in the profile. A read of a task's flows runs 11 statements on 11 rents. Each rent costs seven reset statements, no round trip, and 5% of execution time in all.
+- **Savepoints are 11% of the round trips, and three saves need one.** A plain request has 30, which is 60 round trips. From the code, only the job enqueue for a timer or conditional-boundary occurrence and the saves of timer and conditional-boundary subscriptions catch a database error and go on in the same transaction; two of the 30 are theirs. The engine catches only its own domain errors, and six repository saves that report a taken name or key throw a conflict out of their transaction. This completes the answer to the open question on savepoints.
+- **Rows that every transition locks get a multixact.** After 60 purchase requests with autovacuum paused on those tables, 60 of 60 replaced versions of token rows carried one, 94 of 94 of instance rows, 38 of 39 of task rows, and 1,446 of 1,868 of node-execution rows. It is the pattern phase 4 found on jobs: the row is locked under the transaction's id and updated under a savepoint's. A scan never marks the index entry of such a version dead, so the indexes on tasks, tokens, and instances keep those entries until a vacuum. How much the inbox and the instance list read because of it was not measured.
+- **Most cancellation statements cancel nothing.** Each token move sends an update for timer subscriptions, one for conditional-boundary subscriptions, and one for jobs: 35 statements in a plain request. Four of them belong to the one move that has something to cancel, when the token leaves the task with the timer boundary: the timer subscription, its job, and the two updates that follow a cancelled job. The showcase has no conditional boundary.
+- **The position is read again to find the definition.** `LoadVariablesAsync` reads the instance, its tokens, and its tasks, three statements, before it reads the variables, though its caller holds the instance and the definition. A plain request reads the variables 15 times. In all, 142 of its 460 commands read instances, tokens, or tasks without a lock.
+- **A task is read twice before its lock, and its visit's id each time.** The task-addressed action reads the task, calls the shared action code, and that reads it again. Every task read runs a second statement for the id of the task's node execution, 20 times in a plain request.
+- **A task action builds the full detail for a short answer.** After its commit the action reads the instance detail in a snapshot, 15 statements and a commit, and its acknowledgement uses the status, the current node, the update time, the fault, the positions, and the completion. Four actions make 64 of the 541 round trips.
+- **Reads after routing run whatever the definition has.** Each transition reads the active tokens for inclusive merges and for multi-instance tasks, the active tasks for assignment and claim inheritance, and for claim inheritance the instance's whole history. The showcase uses three of the four; a definition that uses none pays for all, and the history read grows with every loop.
+- **Saves are already batches.** EF sends each save as one command with all its rows, and a second command for the token, because a token and its new visit refer to each other and the visit's id comes from the database. A plain request has 48 such commands in its 30 saves. Merging the saves of successive routing steps would remove an estimated 15 to 20 round trips, and with them most of the 13.6 updates of `workflow_instances."UpdatedAt"`, which take 3.0% of execution time, 3 ms a purchase request.
+- **The six lock statements are 36 round trips** of a plain request, one set for each transaction. The showcase has no complex gateway, so one of the six never finds a row.
+- **Settings are 32 statements.** Workflow settings are read once in each request, 18 times, and an engine setting 14 times. Both are contracts and stay.
+- **A Worker job, roughly.** In a 92-second run with 2 timer users and 1 signal user, 72 jobs, 57 of them signal deliveries, took about 9 connections, 50 commands, 4 savepoints, and 4 transactions each, after subtracting an idle Worker's periodic services, which alone take 108 connections and run 228 commands a minute. The count mixes job kinds and does not include the lease rounds, which do not go through EF.
+- **No stall.** No request took longer than 1.1 seconds in the nine minutes of rate runs.
+
+**Not measured.** No change was tried: every saving in the plan is counted from the trace, not timed. The trace is of one workflow, the showcase. The large databases were not used: a transition sends the same statements there.
+
+### Phase 5 steps 1 and 2 (2026-12-20)
+
+Implemented on 2026-12-20 on commit `6419f6a`, as the [plan](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration)'s steps 1 and 2. No product code changed; these are the measures and the guard that the later steps are checked against.
+
+**The budget test.** `PurchaseRequestBudgetTests` sends the load test's purchase request through an API host whose `AppDbContext` counts its work (`DatabaseRoundTripCounter`), after one warm-up request, and holds each request to a budget. It counts what the evidence's trace counted, request by request:
+
+| Path | HTTP requests | Connections taken | Commands | Savepoints | Commits | Round trips |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plain | 21 | 130 | 457 | 30 | 21 | 538 |
+| With the board vote | 29 | 203 | 613 | 35 | 27 | 710 |
+
+The evidence's 133 connections and 541 round trips, and 206 and 713 with the board vote, also hold the load test's two reads of the definition at its start. The budgets are these counts. On the board path the budget, supplier, and order actions each take two round trips more than on the plain path, and so does the instance detail.
+
+**The load test.** With `pg_stat_statements` the report adds a statements line. In the 300-request profile at 8 users it gave 1,639 statements for each purchase request, the evidence's figure, 72.5 for each HTTP request. `sql/top-statements.sql` now lists every kind of statement, so connection resets show.
+
+**The characterization.** `TransitionCharacterizationTests` holds 54 scenarios, each on a workflow of the example catalog, some with an error boundary removed:
+
+| Group | Scenarios |
+| --- | ---: |
+| The purchase-request showcase: plain path, board vote with early quorum, rejection, review deadline, terminate end | 5 |
+| Starts: by request and by message, each with a business key and an idempotency key; by signal; by timer | 4 |
+| User tasks: claim, unclaim, and claim bypass; assign and unassign; claim inheritance; assignment inheritance; a visibility condition true and false; an action a flow condition refuses; a delegated action | 7 |
+| Gateways: exclusive, parallel, inclusive, complex with a cancelling join, complex start and reset, scoped interrupt | 6 |
+| Events: message catch with a delivery receipt, timer catch, both conditional catches, both conditional boundaries, timer boundaries of both kinds, signal boundaries of both kinds, link events, signal throw, signal end | 11 |
+| Activities: scripts and REST calls inline and as jobs, each failing into an error boundary and without one; a call activity that completes and one that fails; a multi-instance user task; an automatic multi-instance body | 16 |
+| Administration: cancel, terminal reactivation, version change, administrative action, variable update | 5 |
+
+- **Each scenario checks its case** before it compares: a history note, a node visit, a cancelled task, an incident, or an instance status that only that case produces.
+- **The records** are one file per scenario, 1.4 MB in all. The 54 run in about two minutes.
+- **Stable.** The full suite found one value that followed the clock: a snapshot's `SizeBytes` counts stored JSON whose times print without trailing zeros, so it read 395 once against a record of 396. Byte counts of stored JSON are now `<size>`, as times are; re-recorded, the records changed in those values only. Replayed three times after that, alone, every scenario matched its record.
+- **Sensitive.** With the cancellation of timer subscriptions removed from one call site, the plain path's record differed at the review deadline's subscription: `active` where the record has `cancelled`. That is the fault a wrong skip of design part 4 would make.
+
+**What differs from the plan.**
+
+- **Ids are kept as they are,** not replaced by their order of appearance. Each scenario has a database of its own, where a table's ids follow the order of its inserts, so they are stable and stricter: they change when the rows a table receives, or their order, change.
+- **Times become `<time>`,** not their order of appearance. Two clock readings in one transaction can be equal on one run and differ on the next, so their order is not stable. A change that only moves a time, such as one write of `UpdatedAt` in a transaction instead of several, is therefore not seen; the phase plans none.
+- **The record holds the tables that differ from the template,** whatever owns their rows. The harness's own webhook subscription and the key ring are left out.
+- **The timer start** is scheduled by one pass of the Worker's timer-start reconciliation, called as `CronTimerStartRuntimeTests` call it.
+
+**Tests.** The full suite ran 6,816 tests: 6,815 passed, and the one failure was the `SizeBytes` value above, fixed in the normalizer before the records were taken again. No page changed, so the browser suites were not run.
+
 ### History slows every transition
 
 From [months of history](../deployment.md#months-of-history):
@@ -777,6 +918,7 @@ Measured with `pg_stat_statements` over 300 purchase requests at 8 users (6,780 
 - **Writes that cost most.** Inserting `node_executions` rows took 9% of execution time (13 rows, 1.3 ms each), `instance_variables` 8%, `instance_history` 5%, and the flow-evidence tables 6%. `UPDATE workflow_instances SET "UpdatedAt"` ran 14 times.
 - **Statements that may have nothing to do.** Bulk updates that cancel conditional-boundary subscriptions, timer subscriptions, and jobs each ran 11 times for one purchase request, whatever the node had. The showcase has one timer boundary and no conditional boundary. Signal subscriptions already skip their statement when the definition has no signal wait.
 - **Execution is the smaller part.** Statements executed for 58 seconds of a 79-second run, while PostgreSQL used about two processors in the equivalent recorded run. The rest is work around each statement, such as parsing and planning, which the next table confirms.
+- **Measured again.** The [phase 5 evidence](#phase-5-evidence-2026-12-20) repeats this profile on the build with phases 1 to 4 and traces one purchase request statement by statement. The application sends the same reads and writes; a reset is now seven statements, and the round trips, 541 for one request, are where its time goes.
 
 ### Connection settings tried
 
@@ -893,14 +1035,24 @@ One decision came back to the user after phase 4's measurements, as its plan's r
 - **The default share after the runs.** No share met both timing criteria. With 300 users no run kept its timer jobs within 0.3 seconds at p95: intermediate timer jobs took 0.58–4.4 seconds at every share, and before the phase three of the four timer figures were above 0.3 too. With 600 users only a share of 4 brought signal deliveries within 5 seconds at p95, while timers then began 20–21 seconds late at the median; at 3 the deliveries took 31–35 seconds and timers 7.6–7.9. The machine was 93–96% busy, so the share only chooses which class waits; see the [phase 4 results](#phase-4-results-2026-12-18). *Proposed: keep 3, because no class then waits minutes and at 300 users every wait stays within seconds, and record both criteria as not met with this cause. Decided on 2026-12-18: keep 3.*
 - **Dead entries that no scan skips.** Found on 2026-12-18 by the runs that followed. The round's checks for exhausted and expired leases took 0.3–0.9 ms in the morning and 2–8 ms in the evening, in both builds, and set most of a round's time. Each job that leaves `running` leaves an index entry until the next vacuum. PostgreSQL normally marks such an entry dead the first time a scan passes it, but not here: the job's row was locked in the job's transaction and saved in EF's automatic savepoint, so the replaced row version carries a multixact, and a scan never marks such a version's entries dead. Every round read them all again, and autovacuum waits for 20% of the table, so the wait grows with the job table. Three ways out: save the five changes of a job's state without the savepoint, in this phase; record it and change every save in phase 5; or vacuum the job table sooner with a migration, which limits the dead entries without removing their cost. *Proposed: the first, because the round is this phase's subject and it needs no migration. Decided on 2026-12-19: the first; see the [phase 4 results](#phase-4-results-2026-12-18).*
 
+Phase 5. Its three design questions were answered on 2026-12-20; the [phase 5 evidence](#phase-5-evidence-2026-12-20) has the measurements.
+
+- **Repeated reads.** Which reads may be reused inside one transaction? A row read before its `FOR UPDATE` lock must be read again after it. *Answered: that rule stays, and two more follow from the trace. After the lock, the tracked row is the row. A list read without tracking may be used again only while the transaction has saved nothing since. The repeats the trace found need no cache: a caller passes on what it holds. They are the position that `LoadVariablesAsync` reads again to find the definition, the task read twice before its lock, the id of a task's visit, and the full detail read for an acknowledgement.*
+- **Fewer saves.** Does combining `SaveChanges` calls change the lock order, the order the commit-time triggers see, or what an error boundary keeps when a script fails? *Answered: it can change what the triggers see, and it is not needed. EF already sends each save as one batch, so merging the saves of successive routing steps would remove an estimated 15 to 20 of a purchase request's 541 round trips. It would also turn two updates of one row into one, or an insert and an update into one insert, and the capture triggers fire for each change of a row. The plan merges no saves across a statement that reads. What an error boundary keeps does not depend on a savepoint: the engine validates a whole batch before it stages a write, and catches only its own errors.*
+- **Savepoints.** Does any path depend on EF's automatic savepoint to continue a transaction after a failed save? *Partly answered on 2026-12-19: the job enqueue and the saves of timer and conditional-boundary subscriptions catch a duplicate and read the existing row in the same transaction, so they need it; the saves that report a taken name end their transaction with a conflict. The five changes of a job's state did not and no longer use it. Elsewhere a save after a `FOR UPDATE` lock still leaves a multixact on the rows the transaction locked; phase 5 should check which of their indexes a scan reads often. Answered on 2026-12-20: those three saves are the only ones. Every `catch` of a database error in the source was read: six repository saves turn a unique violation into a conflict and leave their transaction, retention's two catches follow a rollback, and the engine catches domain errors only. The multixacts are on the rows every transition locks: 192 of 193 replaced versions of task, token, and instance rows carried one. What the scans of their indexes then read was not measured; the plan's step 3 measures it.*
+
+Three decisions were the user's before phase 5 started. All three were decided on 2026-12-20, each as proposed:
+
+- **How far to go.** What throughput is enough? Phase 5 is the costly one, and its target should come from a real deployment's needs. *Proposed: the four parts of the [plan](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration): one connection for a request, no automatic savepoint, no statement with nothing to do, and no repeated read. Counted from the trace, they take a plain purchase request from 541 round trips to about 340 and from 1,582 statements to about 600; the rate criterion asks for 15%. None of them changes the order of two writes. Decided: the four parts. The alternatives were:*
+  - *Only the connection and the savepoints. About half the statements and a tenth of the round trips go, with two small changes and no change to any read or cancellation.*
+  - *Everything in the outline, with merged saves and one write of `UpdatedAt` in a transaction. It adds 15 to 20 round trips to the saving, through the one change that can alter what the capture triggers record.*
+- **Savepoints for every context.** *Proposed: `AppDbContext` turns automatic savepoints off in every host, and the three saves that go on after a duplicate ask for one. A later save that must survive a database error then has to ask too, and `AGENTS.md` will say so. The alternative keeps the default and turns the savepoint off save by save, as phase 4 did for five job saves: nothing unknown can break, but every save added later pays two round trips and leaves multixacts until someone notices. Decided: off in every host.*
+- **Skips that rely on what is stored.** *Proposed: the cancellation of timer subscriptions and timer jobs is skipped when the node a token leaves is not a timer catch and has no timer boundary, after the checked run of step 6 has passed with every skip still executed and verified. On the showcase that skips 31 of 35 cancellation statements. The alternative skips by the definition only, as signal subscriptions are skipped today: 11 of 35 on the showcase, because it has one timer boundary. Decided: by the node, once the checked run has passed.*
+
 Later phases:
 
-- **Stalls.** What caused the 6-to-8-second stalls in two runs without preparation: checkpoints on the Docker disk, or something in Flowbit?
-- **Repeated reads.** Which reads may be reused inside one transaction? A row read before its `FOR UPDATE` lock must be read again after it.
-- **Fewer saves.** Does combining `SaveChanges` calls change the lock order, the order the commit-time triggers see, or what an error boundary keeps when a script fails?
-- **Savepoints.** Does any path depend on EF's automatic savepoint to continue a transaction after a failed save? *Partly answered on 2026-12-19: the job enqueue and the saves of timer and conditional-boundary subscriptions catch a duplicate and read the existing row in the same transaction, so they need it; the saves that report a taken name end their transaction with a conflict. The five changes of a job's state did not and no longer use it. Elsewhere a save after a `FOR UPDATE` lock still leaves a multixact on the rows the transaction locked; phase 5 should check which of their indexes a scan reads often.*
+- **Stalls.** What caused the 6-to-8-second stalls in two runs without preparation: checkpoints on the Docker disk, or something in Flowbit? *Not answered. The rate runs of 2026-12-20, with preparation, showed none: their slowest request took 1.1 seconds.*
 - **Synchronous REST calls.** Should saving warn about a service task without `asyncBefore` whose timeout is long?
-- **How far to go.** What throughput is enough? Phase 5 is the costly one, and its target should come from a real deployment's needs.
 - **The capture lookup.** Which fix should it get?
   - Rewrite `lifecycle_event_targets` so that no row estimate can multiply its work, for example by reading each active subscription's current revision through its primary key.
   - Or refresh the statistics when subscriptions change state.
@@ -916,7 +1068,7 @@ Each phase ends with its figures recorded on this page and in [Capacity planning
 
 ### Status by part
 
-Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then implemented, on 2026-12-11 and 12 when phase 3 was planned, implemented, and measured, on 2026-12-18 when phase 4 was planned, and on 2026-12-19 when it was implemented and measured. Phases 1 to 4 are implemented. The steps under phases 5 and 6 are an outline, and each of those phases needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
+Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then implemented, on 2026-12-11 and 12 when phase 3 was planned, implemented, and measured, on 2026-12-18 when phase 4 was planned, on 2026-12-19 when it was implemented and measured, and on 2026-12-20 when phase 5 was planned. Phases 1 to 4 are implemented, and phase 5 has its plan. The steps under phase 6 are an outline, and that phase needs the parts of a [written plan](README.md#writing-a-plan) that apply to it before its work starts.
 
 | Part | Status | Before work starts |
 | --- | --- | --- |
@@ -925,7 +1077,8 @@ Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then imple
 | Phase 3: retention | Implemented | Planned on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11), agreed by the user with all three decisions as proposed, implemented the same day, and measured on 2026-12-11 and 12; see its [results](#phase-3-results-2026-12-12). One addition went beyond the plan because a measurement asked for it: the preview answers at once for an empty table. |
 | Vacuuming `user_tasks` | Implemented | Found by phase 3's measurements, decided by the user on 2026-12-12 as proposed in [open questions](#open-questions), implemented and measured the same day; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). |
 | Phase 4: Worker job picking | Implemented | Planned on 2026-12-18 from the [phase 4 evidence](#phase-4-evidence-2026-12-18), which was its measuring step, and agreed by the user the same day with both decisions as proposed: cheaper rounds belong to the phase, and the share is a new option that defaults to half the activity slots; see [open questions](#open-questions). Implemented on 2026-12-18 and 19 and measured on 2026-12-19; see its [results](#phase-4-results-2026-12-18). Three changes went beyond the plan, each because a measurement asked for it: the ranking statement finds the instances at `MaxPerInstance` once, runs with sorting turned off, and the five changes of a leased job's state save without EF's savepoint, which the user chose on 2026-12-19. Five of its nine criteria are met. The two timing criteria are not, by the user's decision to keep the default share at 3, and neither are seven of eight slots in use or rounds of 15 ms with 300 timer users on this machine. |
-| Phases 5 and 6 | Not planned | Each is planned on its own, starting from its own measuring step. |
+| Phase 5: fewer statements | In progress | Planned on 2026-12-20 from the [phase 5 evidence](#phase-5-evidence-2026-12-20), which was its measuring step, and agreed by the user the same day with all three decisions as proposed: the phase goes as far as its four parts, savepoints are off for every context, and a cancellation is skipped by the node a token leaves once the checked run has passed; see [open questions](#open-questions). Steps 1 and 2, the budget test, the load test's statement line, and the characterization of transitions, were implemented the same day and change no product code; see [phase 5 steps 1 and 2](#phase-5-steps-1-and-2-2026-12-20). Step 3 is next. The plan left out two of the outline's steps, merged saves and one write of `UpdatedAt`, because the evidence puts their gain at 15 to 20 of 541 round trips. |
+| Phase 6: smaller rows | Not planned | Planned on its own, starting from its own measuring step. |
 | Webhook capture lookup | Needs a decision | The choice of fix and of when it ships. Its steps are otherwise complete. |
 
 ### Risk to current features
@@ -938,7 +1091,7 @@ No phase is meant to change what a workflow does, what an API returns, or what a
 | 2. Reads at scale | High | The inbox statement carries the rules for who sees a task: roles, assignment, claims, delegation, one item per actor, and visibility conditions. A rewrite could show or hide a task wrongly, or change a count, an order, or a page. A wrong wake-up time could start Worker jobs late. | The existing inbox and search tests, a test that compares the old and the new statements over generated data, and the probes. The Worker still polls on its interval if a wake-up is missed. |
 | 3. Retention | Medium | Removing more in a run holds locks longer and writes more, which can slow running work. A mistake could remove a protected row, or history without its pruned marker. A saved position that passes an instance too early leaves its rows forever. | The existing retention tests and protections, the busy-queue check, a test that compares what retention leaves with what the rules allow, and a purchase run beside retention. |
 | 4. Worker job picking | Medium | A mistake could starve timer jobs in place of activity jobs, break the one-job-for-each-instance rule, or lease a job without its attempt row. Under overload, timers start later than today because activity jobs take a share. | The change stays inside job leasing. A test compares the new round's choices with those of the round it replaces, the existing lease and fairness tests keep running, and a new test holds a backlog of each class. |
-| 5. Fewer statements | High | This phase edits the transaction code of the engine. A reused row can be stale, a combined save can change the order that webhook capture or an error boundary sees, and such faults may show only under concurrency. | One step at a time, each behind the existing engine tests, the lock-order and capture tests, and a rerun of the load test. A step that cannot be shown safe is dropped. |
+| 5. Fewer statements | Medium as planned; high with merged saves | This phase edits the transaction code of the engine. A reused row can be stale, a skipped cancellation can leave a subscription open, a save that should have continued can fail its transaction, and a request that holds a connection can exhaust a small pool. A combined save could change what webhook capture sees, which is why the plan combines none. | One step at a time, each behind a recorded characterization of what transitions write, a run of every suite with each skip still executed and checked, the lock-order and capture tests, and a rerun of the load test. A step that cannot be shown safe is dropped. |
 | 6. Smaller rows | Medium | Moving the snapshots out of `node_executions` needs a migration and changes what the node-activity pages read. | A migration with a backfill, the node-execution API tests, and a browser check of the Activity pages. |
 | Capture lookup | Medium | The function runs inside the commit of every captured transition. A mistake could record an event for the wrong subscriptions, miss one, or fail the commit. | The capture tests, a test that compares the old and the new function over generated subscriptions, and the whole-suite producer sweep. |
 
@@ -1407,16 +1560,162 @@ Steps 3 and 4 can each land on their own. Step 5 builds on step 4, and step 6 on
 - **A reference round in the tests.** It is a copy of today's code, kept to compare with. A later change of a lease rule must retire it and not maintain it.
 - **A deployment that tuned `ActivityConcurrency`** gets a share it did not choose. The default follows its value, and 0 turns the share off.
 
-### Phase 5: fewer statements for each transition (effort L)
+### Phase 5: fewer statements for each transition (effort L, no migration)
 
-Run the statement profile before and after each step, and land each step on its own. No step may change the lock order, an activation fence, what the commit-time triggers capture, or any API response.
+Planned on 2026-12-20 from the [phase 5 evidence](#phase-5-evidence-2026-12-20), which was its measuring step. Agreed by the user on 2026-12-20, with all three decisions under [open questions](#open-questions) as proposed. No step may change the lock order, an activation fence, what the commit-time triggers capture, the rows a transition writes or their order within a table, or any API response.
 
-1. Hold one connection for a request or job scope, so a request resets its connection once, not ten times.
-2. Skip the cancellation statements for conditional-boundary subscriptions, timer subscriptions, and jobs when the definition has no element that could own one.
-3. Write `workflow_instances."UpdatedAt"` once in a transaction.
-4. Reuse the instance, token, and task rows a transaction has already locked and read.
-5. Combine the saves of one transition so inserts and updates are sent in batches, and turn off automatic savepoints where nothing depends on them.
-6. Record throughput, the statement count, and the lock and deadlock checks after each step.
+#### Scope and decisions
+
+- **In scope.**
+  - How a request of the API takes database connections, and a Worker job if step 5 measures a gain.
+  - EF's automatic savepoint around every save inside a transaction.
+  - Statements that have nothing to do for the definition, node, or task at hand: the bulk cancellations when a token leaves a node, the reads after routing, and the inbox-visibility check of a task without a condition.
+  - Reads that one request repeats: a task with its visit, an instance's position, and the full detail that a task action builds for a short acknowledgement.
+  - The measures: a test that pins the connections and round trips of each request of the showcase, and the load test's statement profile.
+- **Decided by the user** on 2026-12-20, each as proposed; see [open questions](#open-questions):
+  - The phase stops at these four parts. Merging the saves of several routing steps, the outline's step 5, is left out.
+  - Savepoints are off for every `AppDbContext`, and the three saves that go on after a duplicate ask for one.
+  - A cancellation is skipped by the node a token leaves, not only by the definition, once the checked run of step 6 passes.
+- **Not in scope.**
+  - Merging the saves of several routing steps into one. The evidence puts its gain at 15 to 20 of 541 round trips, and it is the change that could alter what the capture triggers see: two updates of one row would become one.
+  - Writing `workflow_instances."UpdatedAt"` once in a transaction, the outline's step 3. It needs the same merging, and its 13.6 updates take 3 ms of a purchase request.
+  - Another way to allocate ids, which would let EF send a token and its new visit in one batch. Ids must stay in the order an instance wrote them: history is listed by id, and the current-value projection keeps the row with the greatest id.
+  - The save and the second read of the variables that precede the check of conditional events, also where a definition has none. Skipping the save would move the insert of submitted variables into the next batch, the one write the phase would move, for about six round trips.
+  - Settings. Workflow settings are read once in each scope by contract, and an engine setting when a request needs it.
+  - The six lock statements of `GetInstanceForUpdateAsync`. Skipping the one for complex-gateway states where a definition has no complex gateway would save six round trips of a plain purchase request, and sending all six together about thirty. A missed lock is a fault of another kind than a missed cancellation, and sending them together needs hand-written loading of tracked rows, so both stay out.
+  - The search limit's `SET LOCAL`, the inbox statement, lease rounds, and retention: phases 2 to 4.
+  - What a Worker job does between its transactions, the Worker's periodic services, and the statements of a signal delivery.
+  - Any table, index, route, response, or page.
+
+#### Design
+
+**1. Three measures, and a test that pins them.**
+
+- **Connections taken:** rents from the pool. Npgsql sends seven reset statements with the first command after each.
+- **Round trips:** EF commands, plus two for each savepoint, plus one for each commit. A command may carry several statements.
+- **Statements:** PostgreSQL's count from `pg_stat_statements`, plus savepoint statements, which that count misses once Npgsql has prepared them.
+- **The budget test** (`PurchaseRequestBudgetTests`, against PostgreSQL through the real API host). It runs the plain path and the board-vote path of the showcase with the load test's actors and requests. For each request it counts the connections opened, the commands, the savepoints, the commits, and the rollbacks, through three EF interceptors (`DatabaseRoundTripCounter`) on a host of its own over the collection's database. It asserts a budget for each kind of request on each path and for the whole purchase request. Each step lowers the budgets to what it reached, so a later change that adds a round trip fails a test.
+- **The load test.** `sql/top-statements.sql` lists every kind of statement, not only the twelve that took most time, so resets show. With `--database` and only purchase users, the report adds the statements for each purchase request and says that prepared savepoint statements are not among them.
+
+**2. One connection for a request.**
+
+- **The mechanism.** A scoped `ScopeConnection` in `Flowbit.Infrastructure` opens the connection of the scope's `AppDbContext` once (`Database.OpenConnectionAsync`) and closes it once. While it is open, EF does not close and reopen the connection around a command or a transaction, so the request's statements, its transaction, and its snapshot read use one rent from the pool. The service layer sees a port, `IScopeConnection`, with `HoldAsync` and `ReleaseAsync`.
+- **Where.** An endpoint filter on the route groups that `MapFlowbitApiEndpoints` maps. It holds before the handler runs and releases in a `finally` when the handler returns, which is before the response body is written. In a host without the port, such as the contract tests' route surface, the filter passes the request through.
+- **Not held.** The AI authoring routes inside the workflows group, which stream for up to 30 minutes and use the database for moments of that.
+- **Session state.** With one connection, a session setting would reach the request's later statements. Flowbit sets none: every setting is `SET LOCAL` and every advisory lock is transaction-scoped, as `AGENTS.md` already requires.
+- **The pool.** Today a request holds a connection only while a statement or a transaction runs, and a request that finds the pool empty waits at that statement. Held, a request takes its connection at its start and waits there. `Maximum Pool Size` then bounds the requests that use the database at once. Step 4 repeats phase 1's burst of 132 users and compares the waits.
+- **What it saves.** 110 of the 133 rents of a plain purchase request, which is 770 of its 1,582 statements, and no round trip.
+- **A Worker job.** Not decided by this plan. The evidence's rough count is nine rents a job, most of them in signal-delivery jobs, which open a scope for each delivery. Step 5 counts the rents of each kind of job. A job is given a held connection only if a run with 300 timer users and 8 signal users then shows a gain. It would release before an external call and before it opens a child scope, so that no pooled connection waits on HTTP and no job holds two.
+
+**3. No automatic savepoint.**
+
+- **The change.** `AppDbContext` sets `Database.AutoSavepointsEnabled` to false when it is created, in every host. A save inside a transaction then sends its batches and nothing else.
+- **Three saves keep one.** `WorkflowJobRepository.EnqueueAsync` for a job that names a timer or conditional-boundary occurrence, `TimerSubscriptionRepository.CreateAsync`, and `ConditionalBoundarySubscriptionRepository.CreateManyAsync` catch a unique violation and read the existing row in the same transaction. They save through one helper, `SaveWithSavepointAsync`, which turns the setting on for that save. What they do does not change.
+- **Every other failing save ends its transaction today.** The engine catches `WorkflowDomainException`, never a database error, and the six repository saves that report a taken name or key throw a conflict out of their transaction. Without a savepoint PostgreSQL marks the transaction as failed at the statement, and the same rollback follows.
+- **A missed path is loud.** Code that went on after a failed save would get `25P02` from its next statement. The full suite runs with the change in step 3, and the tests of the three duplicate paths stay as they are.
+- **Phase 4's helper goes.** `SaveInLockingTransactionAsync` saved five changes of a job's state without a savepoint. They become plain saves, and its test stays.
+- **What it saves.** 56 of the 60 savepoint round trips of a plain purchase request.
+- **Dead index entries.** A row that a transaction locked and then updated inside a savepoint gets a multixact, and no scan marks the index entry of such a version dead; phase 4 found this on `workflow_jobs`. The evidence shows the same on the rows every transition locks: 192 of the 193 replaced versions of task, token, and instance rows carried one. Without a savepoint the update runs under the transaction's own id, as phase 4's test shows for jobs. Step 3 checks that for these rows and measures what the inbox and the instance list read between vacuums with and without savepoints.
+
+**4. Statements with nothing to do.** A new cache of facts for each definition, `DefinitionRuntimeFacts`, sits beside `GatewayTopologyCache` and is keyed by the immutable definition id as it is. A skip is one of two kinds.
+
+*Decided by the definition or the row alone.* The code behind each read acts only on nodes of the current definition that have a property. When no node has it, the read cannot lead to work:
+
+| Skipped | When |
+| --- | --- |
+| The read of the whole history and of the active tasks for claim inheritance | No user task has a `claimMode` of `previous` or `fromNode`. |
+| The read of the active tasks for assignment inheritance | No user task has `requiresAssignment` with an `assignmentMode` other than `fresh`. |
+| The read of the active tokens for multi-instance tasks to initialize | No user task has `multiInstance`. |
+| The read of the active tokens for inclusive merges to release | No inclusive gateway has one outgoing flow. |
+| The inbox-visibility statement | The task row that the request holds has no `InboxVisibilityConditionId`. The statement answers true for such a task. |
+
+*Relying on what is stored.* These skip a statement because no row of that kind can exist for the token or instance:
+
+| Skipped | When | What keeps it true |
+| --- | --- | --- |
+| The bulk cancellation of conditional-boundary subscriptions | The definition has no conditional boundary. | A version change is blocked while an open subscription's boundary is missing or changed (`open_conditional_boundary_node_missing`, `attached_conditional_boundary_contract_changed`). |
+| The bulk cancellation of timer subscriptions and of timer jobs | The node the token leaves is not a timer catch and has no timer boundary. | The same rules for timers (`open_timer_node_missing`, `attached_timer_contract_changed`). |
+
+- **Checked skips.** An option for test hosts, `WorkflowDiagnostics:VerifySkips`, makes every skip of the second kind run its statement after all and throw when it changes a row. For the first kind it runs the read and throws when the result would have led to work. The full suite and both browser suites run once with it on. No production host sets it.
+- **Signal subscriptions** are already skipped by definition (`SignalEventRules.HasSignalWaits`). The new facts follow that rule and move it into the cache.
+- **What it saves on the showcase.** 31 of 35 cancellation statements, 9 visibility checks, and the token read for inclusive merges. The showcase has claim and assignment inheritance and a multi-instance task, so those three reads after routing stay for it.
+
+**5. Reads once in a request.**
+
+- **A task with its visit.** `GetUserTaskAsync` loads the task's node execution in the same statement. Today a second statement fetches the visit's id, 20 times in a plain purchase request, and a third loads the visit before the task completes.
+- **A task action reads its task once before its lock.** `TakeUserTaskFlowAsync` passes the task it read to `TakeFlowCoreAsync`, which reads it again today. The read under the lock stays.
+- **The position passed, not read again.** `LoadVariablesAsync(instanceId, …)` reads the instance, its tokens, and its tasks only to learn the definition and the current node, which every caller already holds. Callers pass them. The same goes for the other places the trace shows the three statements twice with no write between them.
+- **A short read for a short answer.** The task-addressed action (`POST /api/user-tasks/{taskId}/flows/{flowId}`) builds the full instance detail, 15 statements, and returns the instance's status, current node, update time, and fault with the positions and the completion. It reads those through a new projection method inside the same snapshot read, in about 7 statements. The values are the same, including the positions of finished tokens. The instance-addressed route returns the full detail and keeps its read.
+- **The rule, which answers the open question.** A row read before its lock is read again after it. After the lock, the tracked row is the row. A list that was read without tracking may be used again only while the transaction has saved nothing since.
+- **Outside a transaction** a read-only request then answers from one read of the position where today it reads the position twice, moments apart.
+
+#### Migration
+
+None. No table, column, or index changes.
+
+- **Upgrade.** APIs and Workers of both builds can run side by side: no stored shape and no statement's meaning changes.
+- **What an operator notices.** A request holds one pooled connection for as long as its handler runs, so the pool bounds concurrent requests; the [deployment guide](../deployment.md#database-connections) will say how to size it. Fewer statements and transactions show in PostgreSQL's own statistics.
+
+#### API and Flowbit.Ui
+
+- **API.** No route, request, or response changes.
+- **Flowbit.Ui.** No page changes, so the phase needs no real-browser verification of its own. Both browser suites still run, because every page's requests take the new paths.
+
+#### Tests
+
+- **Characterization of transitions** (`TransitionCharacterizationTests`, against PostgreSQL, written before step 3). Each scenario runs in a database of its own, cloned from a migrated template with lifecycle capture on and a subscription to every event type, through an API host whose Worker jobs the test leases and processes one at a time (`CharacterizationRun`). It records every response body and every row of every table that differs from the template, the captured lifecycle events included, each table in key order. In a database of its own each table's ids follow the order of its inserts, so ids are kept as they are; times become `<time>`, uuids their order of first appearance, and a definition document a short hash of it. The record is taken at the commit before step 3 and committed with the test. Each later step must reproduce it exactly. The record is retired with the next intended change of what a transition writes. Its scenarios:
+  - **The showcase:** the plain path, the board vote with its early quorum, a rejection, the reminder's timer boundary firing, and the terminate end.
+  - **Starts:** by request, by message, by signal, and by timer, with a business key and with an idempotency key.
+  - **Tasks:** claim, unclaim, assign, unassign, claim and assignment inheritance, a visibility condition true and false, an action refused by a flow condition, and a delegated action.
+  - **Gateways:** exclusive, parallel fork and join, inclusive split and merge, a complex gateway through a reset, a cancelling join, and a scoped interrupt.
+  - **Events:** message catch with a receipt, timer catch, conditional catch in both delivery modes, conditional, timer, and signal boundaries of both kinds, link events, a signal throw and a signal end event.
+  - **Activities:** a script and a REST task inline and as jobs, each failing into an error boundary and failing without one; a call activity that completes and one that fails; a multi-instance user task and an automatic multi-instance body.
+  - **Administration:** cancel, terminal reactivation, a version change, an administrative action, and a variable update.
+- **Budgets** (new; design part 1). The plain and the board-vote purchase request, each kind of request with its own budget.
+- **Checked skips.** The full suite and both browser suites with `WorkflowDiagnostics:VerifySkips` on. New tests hold each skip's boundary case: a version change refused while a subscription's boundary is missing, a token that leaves a node with a timer boundary beside one that leaves a node without, and a task with a visibility condition beside one without.
+- **Savepoints** (new and existing). After a task action, the new versions of its task, token, and instance rows have the transaction's own id as `xmin`, the check phase 4 uses for jobs. The duplicate enqueue and the two duplicate subscription saves still return the existing row. A save that PostgreSQL refuses, such as a null character in a value, still answers its mapped `400` and leaves nothing behind.
+- **The scope's connection** (new). One connection for each request, from the budget test. The connection is back in the pool before the response body is written and after a handler that throws. With a pool of 2 and 8 requests at once, every request completes. A contract-test host without a database maps and serves its routes.
+- **Reads** (existing). The statement counts in `InboxVisibilityPostgresApiTests`, `UserDelegationTaskAccessApiTests`, and `UserTaskApiTests` change to the new counts. `SnapshotReadCoverageTests` gains the acknowledgement read: its statements run in one repeatable-read transaction.
+- **Existing suites.** The lock-order and capture tests, the full suite, and both browser suites, because the acceptance suite runs Workers.
+
+#### Documentation
+
+- [Deployment](../deployment.md): under [database connections](../deployment.md#database-connections), that a request holds one connection and what the pool size now bounds; the new figures in [capacity planning](../deployment.md#capacity-planning); in the upgrade notes, that both builds can run together.
+- [Runtime reference](../../Flowbit/README.md): the scope's connection, saves without savepoints, and the facts that skip statements.
+- `AGENTS.md`: a save that goes on after a database error must ask for its savepoint; a new kind of row that a token or an instance can own needs its cancellation or lock, and a fact with a checked skip if it is to be skipped; the connection is released before an external call; the budget test and how to lower a budget.
+- The load test's [README](../../Flowbit/tools/LifecycleLoadTest/README.md): the statement profile, and what `pg_stat_statements` does not count.
+- This page: the results, and each criterion checked or explained. The [API reference](../api-guide.md), the [Flowbit.Ui guide](../ui-guide.md), and the [database schema reference](../database-schema.md) do not change.
+
+#### Steps
+
+1. **Make the measurement repeatable.** Add the budget test with today's counts as its budgets, and the load test's changes (design part 1). Repeat the profile and one traced purchase request at the current commit, and compare with the evidence.
+2. **Record the characterization** at the current commit, and show that its scenarios reach every case in the list.
+3. **Turn automatic savepoints off** (design part 3). Run the full suite. Measure the budgets, three purchase runs in alternation with the build before, and what the inbox and the instance list read after 30 minutes of purchase runs without a vacuum, for both builds.
+4. **Hold one connection for a request** (design part 2). Measure the budgets, three purchase runs in alternation, the burst of 132 users with the pool at 60, and 8 users with the pool at 8.
+5. **Count a Worker job's rents,** with the periodic services subtracted, for timer, script, REST, and signal-delivery jobs. Hold a connection for a job only if the count and a run with 300 timer users and 8 signal users both show a gain.
+6. **Add the facts and the skips** (design part 4), first those decided by the definition alone, then those that rely on what is stored. Run the full suite and both browser suites with checked skips on.
+7. **Change the reads** (design part 5), one at a time, each with its budget.
+8. **Measure every criterion,** and the neighbours:
+   - three runs of 8 purchase users in alternation with the build before the phase, and the 300-request profile;
+   - 300 timer users with 8 signal users, two runs of each build, for the Worker's jobs a second and its waits;
+   - the read probes on the open-task and the combined database, and three purchase runs on the combined database;
+   - two APIs and two Workers with `sql/replica-checks.sql`, and the deadlocks and rollbacks of every run;
+   - the full suite and both browser suites.
+9. **Update the documentation** listed above, and record the results on this page and in [capacity planning](../deployment.md#capacity-planning).
+
+Steps 3 and 4 depend on nothing but steps 1 and 2 and can land in either order. Step 6 and step 7 can each land on their own. A step that the characterization or a checked skip refuses is dropped and recorded here.
+
+#### Risks of this design
+
+- **A transition writes something else.** It is the phase's main risk, and it would be silent. The characterization, the capture tests, and the rule that no save is moved across a statement that reads contain it. Nothing in the plan changes the order of two writes.
+- **A skip misses a row.** A subscription that is not cancelled stays open on a token that has moved. Its timer job then fires against an activation that has ended, where the fence refuses it, or a conditional boundary is evaluated for a host that is gone. That is wasted work and a wrong row in the instance's waits, not a wrong transition, which is why the plan skips cancellations and no lock. The version-change rules, the checked run, and the boundary tests contain it; a later feature that lets a token own a new kind of row must add its fact, and `AGENTS.md` will say so.
+- **A save that should have continued.** A fourth save that catches a database error and goes on would fail its transaction with `25P02`. That is loud; the suite and the audit of every `catch` in the evidence are the checks.
+- **The pool bounds requests.** A handler that waits on something other than the database holds a connection meanwhile. The longest such wait is a synchronous REST service task, which holds a transaction and so a connection today. A pool that was large enough for statements may be too small for requests under a burst; step 4 measures it, and the guide will say to size the pool for concurrent requests.
+- **A connection held across a long response.** The filter releases before the body is written. A route that streams from the database after its handler returns would open a connection again, as today.
+- **One read where there were two.** A read-only request that reads the position once can no longer notice a change between its own reads. It answers from a state that existed, as a request that arrived a moment earlier would.
+- **The machine decides the rate.** The test machine is 94–97% busy with 8 users, and the load test with Docker's virtual machine uses about one of its four processors. The rate criterion is an estimate from processor time per request; it is measured, not derived.
+- **A record in the tests.** The characterization is a stored record of today's writes. A later change that means to alter them must replace it and not edit it line by line.
+- **Budgets that only fall.** A change that needs one more statement must raise a budget in the same commit, which is the point: the reason is then reviewed.
 
 ### Phase 6: smaller rows (effort M)
 

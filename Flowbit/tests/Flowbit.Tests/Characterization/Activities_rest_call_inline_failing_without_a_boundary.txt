@@ -1,0 +1,8 @@
+# Activities_rest_call_inline_failing_without_a_boundary
+## responses
+POST /api/workflows as char-admin -> 201
+{"id":900074000,"name":"Service Task Example 02 - REST Error Boundary and Error End","workflowKey":"example-rest-error-boundary-error-end","version":1,"isPublished":true,"isDefault":true,"createdAt":"<time>","definition":"<definition:A693744C5891>"}
+POST /api/instances as char-example-requester -> 400
+{"error":"Service task #2 REST call failed (No characterization answer for this path.)."}
+## workflow_definitions
+{"Id":900074000,"Name":"Service Task Example 02 - REST Error Boundary and Error End","Version":1,"Definition":"<definition:520CB09E5C1E>","IsPublished":true,"CreatedAt":"<time>","WorkflowKey":"example-rest-error-boundary-error-end","IsDefault":true,"DefaultActivatedAt":"<time>","DefaultActivationId":"<uuid:1>"}

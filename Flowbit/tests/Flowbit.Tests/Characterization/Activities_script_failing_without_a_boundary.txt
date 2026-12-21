@@ -1,0 +1,8 @@
+# Activities_script_failing_without_a_boundary
+## responses
+POST /api/workflows as char-admin -> 201
+{"id":900063000,"name":"Script Example 04 - JavaScript Error Boundary","workflowKey":"example-javascript-error-boundary","version":1,"isPublished":true,"isDefault":true,"createdAt":"<time>","definition":"<definition:25326975D728>"}
+POST /api/instances as char-user -> 400
+{"error":"Script task #2 failed: Intentional example failure"}
+## workflow_definitions
+{"Id":900063000,"Name":"Script Example 04 - JavaScript Error Boundary","Version":1,"Definition":"<definition:48C757946AB8>","IsPublished":true,"CreatedAt":"<time>","WorkflowKey":"example-javascript-error-boundary","IsDefault":true,"DefaultActivatedAt":"<time>","DefaultActivationId":"<uuid:1>"}

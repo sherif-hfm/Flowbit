@@ -2,6 +2,9 @@
 -- container must be started with `-c shared_preload_libraries=pg_stat_statements`, and the
 -- extension created once per database: CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
 -- Reset before a run with: SELECT pg_stat_statements_reset();
+-- The kinds list every statement kind, connection resets included. PostgreSQL leaves out a SAVEPOINT or
+-- RELEASE that runs as a prepared statement, which Npgsql does after a connection's second use of one,
+-- so savepoints count only in the server's log (log_statement = 'all').
 -- PowerShell: Get-Content ./Flowbit/tools/LifecycleLoadTest/sql/top-statements.sql | docker exec -i flowbit-load-pg psql -U flowbit -d <database> -v top=25
 -- Bash:       docker exec -i flowbit-load-pg psql -U flowbit -d <database> -v top=25 < Flowbit/tools/LifecycleLoadTest/sql/top-statements.sql
 \pset footer off
@@ -18,8 +21,7 @@ SELECT 'BY KIND' AS what, upper(split_part(ltrim(query), ' ', 1)) AS kind, sum(c
 FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid
 WHERE d.datname = current_database() AND toplevel AND query NOT ILIKE '%pg_stat_statements%'
 GROUP BY 2
-ORDER BY 4 DESC
-LIMIT 12;
+ORDER BY 4 DESC;
 
 SELECT calls,
        round(total_exec_time::numeric, 0) AS exec_ms,

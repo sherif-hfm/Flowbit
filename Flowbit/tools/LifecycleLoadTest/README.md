@@ -289,6 +289,16 @@ docker rm -f flowbit-load-pg
   run and PostgreSQL transactions per HTTP request; every statement that runs
   outside an explicit transaction counts as one. Its figures include any other
   client of that database.
+- **Statements.** When the database has `pg_stat_statements`, a statements line
+  gives the statements run during the run, for each HTTP request, and, when only
+  purchase requests ran, for each purchase request. The count includes the seven
+  statements Npgsql sends to reset a connection each time a request takes one from
+  the pool, other clients, and the tool's own sampling, about two statements a
+  second. It leaves out every `SAVEPOINT` and `RELEASE` that ran as a prepared
+  statement, which Npgsql does from a connection's second use of one; the server's
+  log shows them with `log_statement = 'all'`. The test
+  `PurchaseRequestBudgetTests` counts the same purchase request's connections and
+  round trips, savepoints included, request by request.
 
 - **Sessions.** With `--database`, the tool samples PostgreSQL's sessions once a
   second and reports how many waited on a lock, how many sat idle inside an open
@@ -669,7 +679,10 @@ times inside them are the original's. Every copy is a completed request; add
 open tasks afterwards with `--park-at`. For the statements behind a slow probe,
 start PostgreSQL with `-c shared_preload_libraries=pg_stat_statements`, run
 `CREATE EXTENSION pg_stat_statements` in the database, and read
-[`sql/top-statements.sql`](sql/top-statements.sql) after a run.
+[`sql/top-statements.sql`](sql/top-statements.sql) after a run. It lists the
+total, every kind of statement with its calls and time, connection resets
+included, and the costliest statements; prepared savepoint statements are not
+among them.
 `--print-token` prints an administrator's token for direct API calls, such as
 starting a [retention](../../../docs/deployment.md#retention-and-backup) run.
 
