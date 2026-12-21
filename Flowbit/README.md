@@ -314,6 +314,17 @@ like that one, so a transaction-mode connection pooler stays safe. See
 [database connections](../docs/deployment.md#database-connections) for the
 measurements, connection poolers, and migrations applied while a host runs.
 
+`AppDbContext` turns Entity Framework's automatic savepoints off (PERF-01 phase 5),
+so a save inside a transaction sends only its own statements, where it used to add a
+`SAVEPOINT` before and a `RELEASE` after. A save that fails therefore fails its
+transaction, which rolls back as it did before, because nothing went on after a failed
+save. The three saves that read the existing row after a duplicate insert, in the same
+transaction, keep a savepoint through `SaveWithSavepointAsync`: a job for a timer or
+conditional-boundary occurrence, a timer subscription, and conditional-boundary
+subscriptions. Without the savepoint, an update of a row that its transaction had
+locked also runs under the transaction's own id; inside one, the replaced version kept
+a multixact, whose index entries PostgreSQL never marks dead during a scan.
+
 ### Reads at scale
 
 PERF-01 phase 2 made the inbox, task management, and the node-execution search cost
@@ -1784,10 +1795,10 @@ cost does not grow with a backlog. It finds the instances already at
 the queue's index in order even after a backlog has left that index sparse.
 `LeaseRoundComparisonTests` compares a round's choice with the round it replaced.
 A change of a leased job's state is saved in the transaction that locked the job,
-without Entity Framework's automatic savepoint. A savepoint left the replaced row
-version with a multixact, whose index entries PostgreSQL never marks dead during
-a scan, so every round read the entry of each job that had left `running` until
-the job table was next vacuumed.
+without Entity Framework's automatic savepoint, as every save is since phase 5 (see
+[Storage](#storage)). A savepoint left the replaced row version with a multixact,
+whose index entries PostgreSQL never marks dead during a scan, so every round read
+the entry of each job that had left `running` until the job table was next vacuumed.
 
 PostgreSQL notifications are wake-up hints; one-second
 polling remains authoritative, a finished job immediately wakes its dispatcher

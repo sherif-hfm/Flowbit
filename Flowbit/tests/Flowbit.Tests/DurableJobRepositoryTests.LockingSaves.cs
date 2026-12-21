@@ -14,7 +14,8 @@ namespace Flowbit.Tests;
 /// job's row. Inside EF's automatic savepoint the update ran under a subtransaction id, the row
 /// version it replaced got a multixact as its xmax, and PostgreSQL never marked that version's
 /// index entries dead during a scan. Every round's statements for expired leases then read the
-/// entry of every job that had left 'running' until the next vacuum.
+/// entry of every job that had left 'running' until the next vacuum. Phase 5 turned the savepoints
+/// off for every save, and this test keeps checking the five changes of a job's state.
 /// </summary>
 public sealed partial class DurableJobRepositoryTests
 {
@@ -99,10 +100,11 @@ public sealed partial class DurableJobRepositoryTests
 
             Assert.Equal(0, savepoints.Count);
 
-            // The control: an ordinary EF save of the locked row gets its savepoint, and the row
-            // shows it, so the two checks above can fail.
+            // The control: a save of the locked row with EF's savepoint, as every save had before
+            // phase 5 turned them off, and the row shows it, so the two checks above can fail.
             await using (var db = CountingContext(savepoints))
             {
+                db.Database.AutoSavepointsEnabled = true;
                 await using var transaction = await db.Database.BeginTransactionAsync();
                 var repository = new WorkflowJobRepository(db, fixture.DataSource);
                 Assert.NotNull(await repository.GetForUpdateAsync(control.JobId, default));

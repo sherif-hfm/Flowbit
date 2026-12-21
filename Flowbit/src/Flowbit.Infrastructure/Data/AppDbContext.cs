@@ -6,8 +6,23 @@ using Flowbit.Shared.Models;
 
 namespace Flowbit.Infrastructure.Data;
 
-public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
+public sealed class AppDbContext : DbContext
 {
+    /// <summary>
+    /// Creates the context with EF's automatic savepoints off (PERF-01 phase 5). A save inside a
+    /// transaction then sends its batches and nothing else, where EF would add a SAVEPOINT before
+    /// and a RELEASE after: two round trips for each save. The savepoint also put each update
+    /// under a subtransaction id, so a row the transaction had locked kept a multixact on its
+    /// replaced version, whose index entries no scan marks dead until a vacuum. Every failing save
+    /// ends its transaction, so the savepoint protected nothing; a save that catches a database
+    /// error and goes on in the same transaction asks for one with
+    /// <see cref="SaveWithSavepointAsync"/>.
+    /// </summary>
+    public AppDbContext(DbContextOptions<AppDbContext> options) : base(options)
+    {
+        Database.AutoSavepointsEnabled = false;
+    }
+
     // A NULL comparison would pass a CHECK, so the shape constraint treats one as a violation.
     internal const string CronShapeConstraintSql =
         "COALESCE((\"ScheduleKind\" = 'cron' AND btrim(\"ScheduleTimeZone\") <> '' AND \"ScheduleCalendar\" IS NULL "
@@ -28,6 +43,25 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     /// read. Only there can tracked entities stand in for the stored rows.
     /// </summary>
     internal bool InLockingTransaction => Database.CurrentTransaction is not null && !InSnapshotRead;
+
+    /// <summary>
+    /// Saves inside a savepoint, for a save that catches a database error, such as a unique
+    /// violation, and goes on in the same transaction. Without the savepoint PostgreSQL would mark
+    /// the whole transaction failed at that statement, and the next one would get 25P02.
+    /// </summary>
+    internal async Task<int> SaveWithSavepointAsync(CancellationToken cancellationToken)
+    {
+        var savepoints = Database.AutoSavepointsEnabled;
+        Database.AutoSavepointsEnabled = true;
+        try
+        {
+            return await SaveChangesAsync(cancellationToken);
+        }
+        finally
+        {
+            Database.AutoSavepointsEnabled = savepoints;
+        }
+    }
 
     public DbSet<LocalUserEntity> LocalUsers => Set<LocalUserEntity>();
     public DbSet<UserAttributeEntity> UserAttributes => Set<UserAttributeEntity>();

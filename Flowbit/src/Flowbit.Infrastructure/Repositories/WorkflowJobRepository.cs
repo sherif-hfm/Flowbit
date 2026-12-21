@@ -30,15 +30,26 @@ public sealed class WorkflowJobRepository(
         var entity = CreateEntity(create, now);
 
         dbContext.WorkflowJobs.Add(entity);
+        // A job for an occurrence reads the existing one when its insert is a duplicate, in the
+        // same transaction, so its save keeps a savepoint. Other jobs have no such key; a
+        // savepoint for them would only add two round trips.
+        var namesOccurrence = create.TimerSubscriptionId is not null
+                && create.ScheduledOccurrenceAt is not null
+            || create.ConditionalBoundarySubscriptionId is not null
+                && create.ConditionalBoundaryOccurrence is not null;
         try
         {
-            await dbContext.SaveChangesAsync(cancellationToken);
+            if (namesOccurrence)
+            {
+                await dbContext.SaveWithSavepointAsync(cancellationToken);
+            }
+            else
+            {
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
         }
         catch (DbUpdateException exception)
-            when ((create.TimerSubscriptionId is not null
-                      && create.ScheduledOccurrenceAt is not null
-                   || create.ConditionalBoundarySubscriptionId is not null
-                      && create.ConditionalBoundaryOccurrence is not null)
+            when (namesOccurrence
                   && exception.InnerException is PostgresException
                   {
                       SqlState: PostgresErrorCodes.UniqueViolation
@@ -1087,10 +1098,10 @@ public sealed class WorkflowJobRepository(
             CreatedAt = DateTimeOffset.UtcNow
         };
         dbContext.WorkflowJobSnapshots.Add(entity);
-        await SaveInLockingTransactionAsync(cancellationToken);
+        await dbContext.SaveChangesAsync(cancellationToken);
         job.SnapshotId = entity.Id;
         job.UpdatedAt = DateTimeOffset.UtcNow;
-        await SaveInLockingTransactionAsync(cancellationToken);
+        await dbContext.SaveChangesAsync(cancellationToken);
         if (transaction is not null)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -1140,7 +1151,7 @@ public sealed class WorkflowJobRepository(
             attempt.FailureDescription = job.LastFailureDescription;
         }
 
-        await SaveInLockingTransactionAsync(cancellationToken);
+        await dbContext.SaveChangesAsync(cancellationToken);
         if (transaction is not null)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -1263,7 +1274,7 @@ public sealed class WorkflowJobRepository(
             attempt.FinishedAt = now;
         }
 
-        await SaveInLockingTransactionAsync(cancellationToken);
+        await dbContext.SaveChangesAsync(cancellationToken);
         if (transaction is not null)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -1310,7 +1321,7 @@ public sealed class WorkflowJobRepository(
             attempt.FailureDescription = job.LastFailureDescription;
         }
 
-        await SaveInLockingTransactionAsync(cancellationToken);
+        await dbContext.SaveChangesAsync(cancellationToken);
         await dbContext.Database.ExecuteSqlRawAsync(
             "SELECT pg_notify('flowbit_jobs', '')",
             cancellationToken);
@@ -1389,7 +1400,7 @@ public sealed class WorkflowJobRepository(
             attempt.FailureDescription = Truncate(details ?? summary, FailureDescriptionLimit);
         }
 
-        await SaveInLockingTransactionAsync(cancellationToken);
+        await dbContext.SaveChangesAsync(cancellationToken);
         if (transaction is not null)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -3212,30 +3223,6 @@ public sealed class WorkflowJobRepository(
                 """)
             .SingleOrDefaultAsync(cancellationToken);
         return job is not null && statuses.Contains(job.Status) ? job : null;
-    }
-
-    // Saves a change of a leased job's state in the transaction that locked the job's row
-    // (FindFencedTrackedAsync), without EF's automatic savepoint. Inside a savepoint the update
-    // runs under a subtransaction id, so the row version it replaces gets a multixact as its
-    // xmax: the lock and the update belong to different transaction ids. PostgreSQL never marks
-    // the index entry of such a version dead during a scan, so the round's statements for expired
-    // leases, and its busy set, read the entry of every job that left 'running' again and again
-    // until workflow_jobs is vacuumed (PERF-01 phase 4). Every caller lets a failed save end its
-    // transaction, so the savepoint protected nothing here. A save that catches an error and goes
-    // on in the same transaction, as the enqueue's does, needs its savepoint and keeps it.
-    private async Task SaveInLockingTransactionAsync(CancellationToken cancellationToken)
-    {
-        var database = dbContext.Database;
-        var savepoints = database.AutoSavepointsEnabled;
-        database.AutoSavepointsEnabled = false;
-        try
-        {
-            await dbContext.SaveChangesAsync(cancellationToken);
-        }
-        finally
-        {
-            database.AutoSavepointsEnabled = savepoints;
-        }
     }
 
     private Task<WorkflowJobAttemptEntity?> GetCurrentAttemptAsync(

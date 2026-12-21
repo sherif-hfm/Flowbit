@@ -22,47 +22,49 @@ public sealed class PurchaseRequestBudgetTests(PostgresApiFixture fixture, ITest
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    // Measured at 6419f6a, the build before phase 5; the counts equal the phase 5 evidence's trace. A read is held
-    // to its kind's count on its path; each task action has its own budget. "flows.vote" reads a board member's
-    // multi-instance item. The totals leave out the load test's two reads of the definition at its start.
+    // Measured after phase 5's step 3, which turned EF's automatic savepoints off: 56 round trips fewer than at
+    // 6419f6a (538), whose counts equal the phase 5 evidence's trace. The start keeps one savepoint for the
+    // reminder's timer subscription and one for its job. A read is held to its kind's count on its path; each task
+    // action has its own budget. "flows.vote" reads a board member's multi-instance item. The totals leave out the
+    // load test's two reads of the definition at its start.
     private static readonly IReadOnlyDictionary<string, Budget> PlainBudgets = new Dictionary<string, Budget>
     {
-        ["start"] = new(9, 61),
+        ["start"] = new(9, 51),
         ["inboxPage"] = new(4, 6),
         ["inboxFind"] = new(4, 6),
         ["flows"] = new(11, 11),
-        ["claim"] = new(12, 29),
+        ["claim"] = new(12, 27),
         ["manageSearch"] = new(1, 8),
-        ["assign"] = new(3, 15),
+        ["assign"] = new(3, 13),
         ["detail"] = new(1, 16),
-        ["approve"] = new(7, 108),
-        ["budget"] = new(7, 63),
-        ["supplier"] = new(7, 92),
-        ["order"] = new(7, 54)
+        ["approve"] = new(7, 90),
+        ["budget"] = new(7, 59),
+        ["supplier"] = new(7, 78),
+        ["order"] = new(7, 48)
     };
 
-    private static readonly Budget PlainTotal = new(130, 538);
+    private static readonly Budget PlainTotal = new(130, 482);
 
     private static readonly IReadOnlyDictionary<string, Budget> BoardBudgets = new Dictionary<string, Budget>
     {
-        ["start"] = new(9, 61),
+        ["start"] = new(9, 51),
         ["inboxPage"] = new(4, 6),
         ["inboxFind"] = new(4, 6),
         ["flows"] = new(11, 11),
         ["flows.vote"] = new(14, 14),
-        ["claim"] = new(12, 29),
+        ["claim"] = new(12, 27),
         ["manageSearch"] = new(1, 8),
-        ["assign"] = new(3, 15),
+        ["assign"] = new(3, 13),
         ["detail"] = new(1, 18),
-        ["approve"] = new(7, 86),
-        ["vote.first"] = new(14, 37),
-        ["vote.second"] = new(15, 97),
-        ["budget"] = new(7, 65),
-        ["supplier"] = new(7, 94),
-        ["order"] = new(7, 56)
+        ["approve"] = new(7, 76),
+        ["vote.first"] = new(14, 35),
+        ["vote.second"] = new(15, 81),
+        ["budget"] = new(7, 61),
+        ["supplier"] = new(7, 80),
+        ["order"] = new(7, 50)
     };
 
-    private static readonly Budget BoardTotal = new(203, 710);
+    private static readonly Budget BoardTotal = new(203, 644);
 
     [Fact]
     public async Task A_plain_purchase_request_stays_within_its_budget()

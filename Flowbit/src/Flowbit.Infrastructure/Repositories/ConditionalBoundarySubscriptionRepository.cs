@@ -43,7 +43,8 @@ public sealed class ConditionalBoundarySubscriptionRepository(AppDbContext dbCon
         dbContext.ConditionalBoundarySubscriptions.AddRange(entities);
         try
         {
-            await dbContext.SaveChangesAsync(cancellationToken);
+            // A duplicate reads the existing subscriptions in the same transaction.
+            await dbContext.SaveWithSavepointAsync(cancellationToken);
             return entities.OrderBy(entity => entity.Id).Select(Map).ToArray();
         }
         catch (DbUpdateException exception)

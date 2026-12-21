@@ -681,16 +681,14 @@ Storage follows the hybrid design:
     and time a change with `sql/lease-ranking.sql` on a database a load run has used.
   - **Dead entries a scan can skip.** The five changes of a leased job's state (stage,
     result ready, complete, retry, incident) lock the row with `FindFencedTrackedAsync`
-    and save through `SaveInLockingTransactionAsync`, which turns off EF's automatic
-    savepoint for that save. Inside the savepoint the update ran under a subtransaction
-    id, the replaced row version got a multixact as its xmax, and PostgreSQL never marks
-    the index entry of such a version dead during a scan: the round's expired-lease
-    statements and its `busy` set read the entry of every job that had left `running`
-    until the next vacuum, 2–8 ms a statement late in a day of load runs. A new write
-    of a row that the same transaction locked `FOR UPDATE` belongs in that helper or in
-    SQL; a save that catches an error and goes on in its transaction, as `EnqueueAsync`
-    does, needs its savepoint. `JobStateChangesSaveInTheLockingTransactionWithoutASavepoint`
-    checks each change through the row's `xmin` and `xmax`.
+    and save without EF's automatic savepoint, as every save has since phase 5 (below).
+    Inside the savepoint the update ran under a subtransaction id, the replaced row
+    version got a multixact as its xmax, and PostgreSQL never marks the index entry of
+    such a version dead during a scan: the round's expired-lease statements and its
+    `busy` set read the entry of every job that had left `running` until the next
+    vacuum, 2–8 ms a statement late in a day of load runs.
+    `JobStateChangesSaveInTheLockingTransactionWithoutASavepoint` checks each change
+    through the row's `xmin` and `xmax`.
   - **Tests.** `LeaseRoundComparisonTests` runs `ReferenceLeaseRound`, the round as it
     was before this phase, beside the repository's round over generated queues and
     expects the same jobs, order, and job and attempt rows. Retire the reference with
@@ -720,6 +718,19 @@ Storage follows the hybrid design:
     hand. Scenario definitions get ids from `900000000 + number * 1000`, because
     `GatewayTopologyCache` and `TimerExpressionPlanCache` are static and keyed by the
     definition id alone; give a new scenario a number of its own.
+  - **No automatic savepoints.** `AppDbContext` turns EF's automatic savepoint off in its
+    constructor, for every host, so a save inside a transaction sends its batches and
+    nothing else: two round trips fewer for each save, and the rows a transaction locked
+    and updated get no multixact. A save that fails fails its transaction, which every
+    caller already let roll back. A save that catches a database error and goes on in the
+    same transaction must call `AppDbContext.SaveWithSavepointAsync`; three do, each
+    reading the existing row after a unique violation: `WorkflowJobRepository.EnqueueAsync`
+    for a job that names a timer or conditional-boundary occurrence,
+    `TimerSubscriptionRepository.CreateAsync`, and
+    `ConditionalBoundarySubscriptionRepository.CreateManyAsync`. Such a save also flushes
+    every other pending change inside its savepoint. A missed one is loud: the next
+    statement fails with `25P02`. `SavepointSaveTests` covers the three duplicates, a
+    failing ordinary save, and the `xmin` of the rows a task action updates.
 
 - Workflow definitions are immutable/versioned JSONB snapshots in
   `workflow_definitions`. Each row also carries `WorkflowKey`, an indexed string

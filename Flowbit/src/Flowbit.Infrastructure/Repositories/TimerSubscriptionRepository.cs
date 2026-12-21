@@ -39,7 +39,8 @@ public sealed class TimerSubscriptionRepository(AppDbContext dbContext)
         dbContext.TimerSubscriptions.Add(entity);
         try
         {
-            await dbContext.SaveChangesAsync(cancellationToken);
+            // A duplicate reads the existing subscription in the same transaction.
+            await dbContext.SaveWithSavepointAsync(cancellationToken);
         }
         catch (DbUpdateException exception)
             when (exception.InnerException is PostgresException
