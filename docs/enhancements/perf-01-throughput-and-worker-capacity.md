@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | In progress since 2026-12-07: phases 1, 2, and 3 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07), [phase 2 results](#phase-2-results-2026-12-09), and [phase 3 results](#phase-3-results-2026-12-12). Phase 3's measurements found that inboxes slow down between vacuums of `user_tasks`; a migration now has autovacuum vacuum the table sooner, see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). Phase 4 was planned on 2026-12-18 from its [evidence](#phase-4-evidence-2026-12-18) and agreed by the user the same day, then implemented on 2026-12-18 and 19 and measured on 2026-12-19, see [phase 4 results](#phase-4-results-2026-12-18). Phase 5 was planned on 2026-12-20 from its [evidence](#phase-5-evidence-2026-12-20) and agreed by the user the same day, with all three decisions as proposed; its steps 1 and 2, the measures and the characterization, were implemented the same day, see [phase 5 steps 1 and 2](#phase-5-steps-1-and-2-2026-12-20), and step 3, which turned EF's automatic savepoints off, on 2026-12-21, see [phase 5 step 3](#phase-5-step-3-no-automatic-savepoints-2026-12-21). Phase 6 is planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
+| Status | In progress since 2026-12-07: phases 1, 2, and 3 are implemented and measured, see [phase 1 results](#phase-1-results-2026-12-07), [phase 2 results](#phase-2-results-2026-12-09), and [phase 3 results](#phase-3-results-2026-12-12). Phase 3's measurements found that inboxes slow down between vacuums of `user_tasks`; a migration now has autovacuum vacuum the table sooner, see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). Phase 4 was planned on 2026-12-18 from its [evidence](#phase-4-evidence-2026-12-18) and agreed by the user the same day, then implemented on 2026-12-18 and 19 and measured on 2026-12-19, see [phase 4 results](#phase-4-results-2026-12-18). Phase 5 was planned on 2026-12-20 from its [evidence](#phase-5-evidence-2026-12-20) and agreed by the user the same day, with all three decisions as proposed; its steps 1 and 2, the measures and the characterization, were implemented the same day, see [phase 5 steps 1 and 2](#phase-5-steps-1-and-2-2026-12-20), and steps 3 and 4, which turned EF's automatic savepoints off and hold one connection for each request, on 2026-12-21, see [phase 5 step 3](#phase-5-step-3-no-automatic-savepoints-2026-12-21) and [phase 5 step 4](#phase-5-step-4-one-connection-for-a-request-2026-12-21). Phase 6 is planned later: see [status by part](#status-by-part). The phase order and the first release were agreed on 2026-11-26, after the wider load tests. |
 | Category | Performance and capacity |
 | Effort | L for all six phases; the first release is S, then M to L, then M |
 | Priority | Not ranked |
@@ -22,7 +22,7 @@ Keep a deployment fast as its data grows, then raise how much work it carries, i
 5. Run fewer database statements for each transition.
 6. Store less for each completed instance.
 
-The first release is phases 1 to 3, and all three are implemented, as [status by part](#status-by-part) says. Each later phase is planned and released on its own; [phase 4](#phase-4-the-workers-job-picking-effort-m-no-migration) is implemented and measured: a Worker's rounds take half as long, and a share of its slots keeps scripts, service calls, and signal deliveries from waiting behind every timer. [Phase 5](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration) is planned and agreed, and its first three steps are implemented: the measures, the characterization, and saves without savepoints. Its evidence shows that a purchase request spends most of its time on 541 round trips to the database, and the plan removes about a third of them. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
+The first release is phases 1 to 3, and all three are implemented, as [status by part](#status-by-part) says. Each later phase is planned and released on its own; [phase 4](#phase-4-the-workers-job-picking-effort-m-no-migration) is implemented and measured: a Worker's rounds take half as long, and a share of its slots keeps scripts, service calls, and signal deliveries from waiting behind every timer. [Phase 5](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration) is planned and agreed, and its first four steps are implemented: the measures, the characterization, saves without savepoints, and one connection for a request. Its evidence shows that a purchase request spends most of its time on 541 round trips to the database, and the plan removes about a third of them. A smaller item found by [INT-02](int-02-webhook-verification-follow-ups.md) is planned beside the phases: the [webhook capture lookup](#webhook-capture-lookup-effort-s-one-migration), which can cost 18 times as much while the subscription statistics are stale.
 
 ## Why it adds value
 
@@ -104,7 +104,7 @@ All phases:
   - [x] Added: with two Workers under the same load no job completes twice and every case completes. Met with 600 timer users: no job completed twice, none was left unfinished, no incident opened, and all 2,178 timer and 32 signal cases completed.
   - [x] Added: 8 purchase-request users alone complete as many requests per second as before the phase, within 3%, in three runs of each build in alternation. Met: 4.93, 4.95, and 5.06 per second against 4.98, 4.91, and 4.94, a mean 0.7% higher.
   - [x] Added: the deployment guide says how to size `MaxConcurrency`, `ActivityConcurrency`, and the new option from the Worker's own series, and [capacity planning](../deployment.md#capacity-planning) records the new figures. Met: [sizing the Worker's slots](../deployment.md#sizing-the-workers-slots) and [the Worker's job picking](../deployment.md#the-workers-job-picking).
-- **Fewer statements for each transition** ([phase 5](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration), planned and agreed on 2026-12-20; steps 1 and 2 implemented the same day, step 3 on 2026-12-21). Its criteria are measured on a small database with one API, on the machine and by the method of the [phase 5 evidence](#phase-5-evidence-2026-12-20), which gives today's figures. The first is the outline's target, stated again; the others were added with the plan. The user agreed on 2026-12-20 that the phase goes as far as its plan. The figures are estimates from one trace and one set of runs, and the phase's results may revise them.
+- **Fewer statements for each transition** ([phase 5](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration), planned and agreed on 2026-12-20; steps 1 and 2 implemented the same day, steps 3 and 4 on 2026-12-21). Its criteria are measured on a small database with one API, on the machine and by the method of the [phase 5 evidence](#phase-5-evidence-2026-12-20), which gives today's figures. The first is the outline's target, stated again; the others were added with the plan. The user agreed on 2026-12-20 that the phase goes as far as its plan. The figures are estimates from one trace and one set of runs, and the phase's results may revise them.
   - [ ] In the profile of 300 purchase requests at 8 users, one purchase request runs at most 700 statements by PostgreSQL's count. Today it runs 1,639, and about 62 savepoint statements that the count misses. The outline's 550 was set when a connection reset was one statement and left about 530 for everything else; a reset is seven statements since phase 1, and 700 leaves about 540.
   - [ ] Added: a plain purchase request by one user makes at most 350 round trips to the database, against 541, and takes one connection from the pool for each HTTP request, 23 against 133. A test pins both for each kind of request.
   - [ ] Added: 8 users complete at least 6.2 purchase requests a second, 15% above today's 5.41, 5.39, and 5.33, in three runs of each build in alternation.
@@ -895,6 +895,60 @@ Implemented and measured on 2026-12-21, as the [plan](#phase-5-fewer-statements-
 - **Rate.** 5.72/s for the build before, 10,303 requests, steady at 5.62–5.80 for each 5 minutes. Step 3's build: 5.81/s, 10,464 requests, at 6.06–6.12 for 15 minutes, then at 5.45–5.66. PostgreSQL's time in statements was the same over the two runs, 1,150 s against 1,153 s for 1.6% more statements, with the same mean for each statement, so the later slowdown was not in the database's statements. It began when autovacuum, on for the other tables, vacuumed about a dozen of them, among them `instance_history`, `instance_variables`, and `workflow_jobs`; its cause was not found. The pair was not alternated, and step 3's run had the larger database: 33,151 completed instances at its end against 22,587.
 - **Growth.** The database grew by 617 MB in the build before's run (61.3 KB for each instance) and by 544 MB in step 3's (53.3 KB). One run each, so it is not established.
 
+### Phase 5 step 4: one connection for a request (2026-12-21)
+
+Implemented and measured on 2026-12-21, as the [plan](#phase-5-fewer-statements-for-each-transition-effort-l-no-migration)'s step 4 (design part 2).
+
+**What changed.**
+
+- `IScopeConnection` (service layer) with `HoldAsync` and `ReleaseAsync`, implemented by `ScopeConnection`. A hold sets `AppDbContext.HoldsConnection`, and `HeldConnectionInterceptor`, which the context adds in its `OnConfiguring`, suppresses Entity Framework's closes while it is set. The connection opened for the scope's first statement then serves every later statement and transaction; the release closes it.
+- `ScopeConnectionFilter` holds the connection around the handler and the endpoint filters of every route that `MapFlowbitApiEndpoints` maps, through one group around them all, and releases it in a `finally`, before the response is written. A host without `IScopeConnection` passes requests through.
+- The AI assistant's document extraction and its two turn routes are marked `.WithoutScopeConnection()`. The other AI routes are short and are held.
+- `WorkflowJobRepository.GetQueueStatisticsAsync`, which the job statistics route reaches, read through a connection of its own; it now reads through the context's connection. It was the only code a request reaches that took a second runtime connection; retention and webhooks use pools of their own, and only Worker job processors open a scope of their own.
+
+**What differs from the plan.** The plan opened the connection before the handler. The first full suite with that ran 31 tests into a refused connection: endpoint tests whose hosts replace the services and have no database. In production a route that never reaches the runtime database, such as webhook management, retention, or the authentication context, would have taken a connection for nothing. The hold therefore begins at the request's first statement, and a request that never reaches the database takes none.
+
+**Tests.**
+
+- **New:** `ScopeConnectionTests`. A start, an instance detail, and a take-flow that fails with `400` after it used the database each take one connection, and the connection is closed when the response starts. Eight requests at once complete on a pool of two, three of them job statistics. With the statistics read's own connection put back, that test fails twice in two runs with the pool exhausted.
+- **Budgets:** every request takes one connection; the connection budgets are lowered to 1. Round trips are unchanged, because a connection taken is not a round trip.
+
+| Path | Connections before | After step 4 |
+| --- | ---: | ---: |
+| Plain | 130 | 21 |
+| With the board vote | 203 | 29 |
+
+- **Characterization:** all 54 scenarios matched their records, unchanged.
+- **Full suite:** 6,822 tests, all passed, after the change above. No page changed, so the browser suites were not run.
+
+**Rate.** Three runs of each build at 8 users for 180 seconds on `perf_p5`, in alternation, with the pool at 60, the database vacuumed before each run, API only. The build before is step 3's, `556f68a`.
+
+| Run | Step 3 | Step 4 |
+| --- | ---: | ---: |
+| 1 | 6.00/s | 6.26/s |
+| 2 | 6.05/s | 6.30/s |
+| 3 | 6.05/s | 6.29/s |
+| Mean | 6.03/s | 6.28/s (+4.1%) |
+
+- **Statements:** PostgreSQL counted 785 for each purchase request, against 1,639. Connections taken, read from the reset statements, fell from about 145 to about 23 for each purchase request, the load test's own sampling included.
+- **Processor time for each purchase request,** means of the three runs: the API 213.8 ms against 209.4 ms (−2.1%), PostgreSQL 215.3 ms against 199.7 ms (−7.2%), and Docker's network backend 73.4 ms against 68.1 ms (−7.1%). The machine was 94–97% busy.
+- No deadlock or rollback in any run.
+
+**132 users at once.** Phase 1's burst: 8 purchase, 120 timer, and 4 signal users with `--ramp 0` for 180 seconds, the API's pool at 60, a Worker of the same build running, the two builds in the order step 3, step 4, step 4, step 3.
+
+| | Step 3 | Step 4 |
+| --- | --- | --- |
+| Purchase requests | 3.34/s, 3.29/s | 3.48/s, 3.56/s |
+| Timer and signal cases | 541 and 136, 541 and 135 | 547 and 142, 546 and 141 |
+| Purchase start, p95 | 408 ms, 405 ms | 376 ms, 369 ms |
+| Signal start, p95 | 341 ms, 332 ms | 304 ms, 283 ms |
+| Timer start, p50 and p95 | 352 and 2,618 ms, 343 and 2,393 ms | 305 and 2,596 ms, 292 and 2,664 ms |
+
+- No case failed, no operation returned an error, and no API log holds a pool or `53300` error. PostgreSQL saw at most 75–76 connections in both builds. The one error line in the logs, in both builds, is the script's readiness check of the OpenAPI document cancelled at startup.
+- Every start was no slower at p95, except the timer starts, which arrive together in the first second: 2.39–2.62 s before against 2.60–2.66 s, while their median fell by about 14%. A held request waits for a connection at its first statement, where before each of its statements waited.
+
+**A pool of 8.** 8 purchase users with the API's pool at 8, the builds in the order step 3, step 4, step 4, step 3: 6.03/s and 6.03/s against 6.14/s and 6.30/s, with no failure. PostgreSQL saw at most 9 connections, and the start's p95 was 152 and 154 ms against 159 and 147 ms. Eight users need no more than eight connections, as they did before.
+
 ### History slows every transition
 
 From [months of history](../deployment.md#months-of-history):
@@ -1121,7 +1175,7 @@ Set on 2026-12-07, updated on 2026-12-09 when phase 2 was planned and then imple
 | Phase 3: retention | Implemented | Planned on 2026-12-11 from the [phase 3 evidence](#phase-3-evidence-2026-12-11), agreed by the user with all three decisions as proposed, implemented the same day, and measured on 2026-12-11 and 12; see its [results](#phase-3-results-2026-12-12). One addition went beyond the plan because a measurement asked for it: the preview answers at once for an empty table. |
 | Vacuuming `user_tasks` | Implemented | Found by phase 3's measurements, decided by the user on 2026-12-12 as proposed in [open questions](#open-questions), implemented and measured the same day; see [vacuuming `user_tasks`](#vacuuming-user_tasks-2026-12-12). |
 | Phase 4: Worker job picking | Implemented | Planned on 2026-12-18 from the [phase 4 evidence](#phase-4-evidence-2026-12-18), which was its measuring step, and agreed by the user the same day with both decisions as proposed: cheaper rounds belong to the phase, and the share is a new option that defaults to half the activity slots; see [open questions](#open-questions). Implemented on 2026-12-18 and 19 and measured on 2026-12-19; see its [results](#phase-4-results-2026-12-18). Three changes went beyond the plan, each because a measurement asked for it: the ranking statement finds the instances at `MaxPerInstance` once, runs with sorting turned off, and the five changes of a leased job's state save without EF's savepoint, which the user chose on 2026-12-19. Five of its nine criteria are met. The two timing criteria are not, by the user's decision to keep the default share at 3, and neither are seven of eight slots in use or rounds of 15 ms with 300 timer users on this machine. |
-| Phase 5: fewer statements | In progress | Planned on 2026-12-20 from the [phase 5 evidence](#phase-5-evidence-2026-12-20), which was its measuring step, and agreed by the user the same day with all three decisions as proposed: the phase goes as far as its four parts, savepoints are off for every context, and a cancellation is skipped by the node a token leaves once the checked run has passed; see [open questions](#open-questions). Steps 1 and 2, the budget test, the load test's statement line, and the characterization of transitions, were implemented the same day and change no product code; see [phase 5 steps 1 and 2](#phase-5-steps-1-and-2-2026-12-20). Step 3, saves without EF's automatic savepoints, was implemented and measured on 2026-12-21: 56 round trips fewer for each purchase request and 4.9% more purchase requests a second; see [phase 5 step 3](#phase-5-step-3-no-automatic-savepoints-2026-12-21). Step 4 is next. The plan left out two of the outline's steps, merged saves and one write of `UpdatedAt`, because the evidence puts their gain at 15 to 20 of 541 round trips. |
+| Phase 5: fewer statements | In progress | Planned on 2026-12-20 from the [phase 5 evidence](#phase-5-evidence-2026-12-20), which was its measuring step, and agreed by the user the same day with all three decisions as proposed: the phase goes as far as its four parts, savepoints are off for every context, and a cancellation is skipped by the node a token leaves once the checked run has passed; see [open questions](#open-questions). Steps 1 and 2, the budget test, the load test's statement line, and the characterization of transitions, were implemented the same day and change no product code; see [phase 5 steps 1 and 2](#phase-5-steps-1-and-2-2026-12-20). Step 3, saves without EF's automatic savepoints, was implemented and measured on 2026-12-21: 56 round trips fewer for each purchase request and 4.9% more purchase requests a second; see [phase 5 step 3](#phase-5-step-3-no-automatic-savepoints-2026-12-21). Step 4, one connection for each request, was implemented and measured the same day: 21 connections for a plain purchase request against 130, 785 statements against 1,639, and 4.1% more purchase requests a second; see [phase 5 step 4](#phase-5-step-4-one-connection-for-a-request-2026-12-21). Step 5 is next. The plan left out two of the outline's steps, merged saves and one write of `UpdatedAt`, because the evidence puts their gain at 15 to 20 of 541 round trips. |
 | Phase 6: smaller rows | Not planned | Planned on its own, starting from its own measuring step. |
 | Webhook capture lookup | Needs a decision | The choice of fix and of when it ships. Its steps are otherwise complete. |
 

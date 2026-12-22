@@ -84,6 +84,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ISignalBroadcastRepository, SignalBroadcastRepository>();
         services.AddScoped<ISignalCatalogRepository, SignalCatalogRepository>();
         services.AddScoped<IUnitOfWork, UnitOfWork>();
+        services.AddScoped<IScopeConnection, ScopeConnection>();
         services.AddScoped<DatabaseInitializer>();
 
         // Hosts register their validated WebhookOptions first; this default serves tools and tests.

@@ -45,6 +45,15 @@ public sealed class AppDbContext : DbContext
     internal bool InLockingTransaction => Database.CurrentTransaction is not null && !InSnapshotRead;
 
     /// <summary>
+    /// True while <see cref="ScopeConnection"/> holds the context's connection: the connection
+    /// stays open across commands and transactions until the hold is released.
+    /// </summary>
+    internal bool HoldsConnection { get; set; }
+
+    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
+        optionsBuilder.AddInterceptors(HeldConnectionInterceptor.Instance);
+
+    /// <summary>
     /// Saves inside a savepoint, for a save that catches a database error, such as a unique
     /// violation, and goes on in the same transaction. Without the savepoint PostgreSQL would mark
     /// the whole transaction failed at that statement, and the next one would get 25P02.

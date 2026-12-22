@@ -1047,3 +1047,20 @@ public interface IUnitOfWork
     Task<IWorkflowTransaction?> BeginSnapshotReadAsync(CancellationToken cancellationToken) =>
         Task.FromResult<IWorkflowTransaction?>(null);
 }
+
+/// <summary>
+/// The database connection of a scope (PERF-01 phase 5). While it is held, every statement,
+/// transaction, and snapshot read of the scope uses one connection, taken from the pool at the
+/// scope's first statement, instead of a connection taken and returned around each of them,
+/// with the seven statements by which the driver resets a connection each time it is taken. A
+/// scope that holds it and never reaches the database takes none. Release it before anything
+/// that waits on something other than the database, such as an external call, so that no
+/// pooled connection waits on it; the scope then takes a connection again when it next needs
+/// one. Holding and releasing are idempotent.
+/// </summary>
+public interface IScopeConnection
+{
+    Task HoldAsync(CancellationToken cancellationToken);
+
+    Task ReleaseAsync();
+}

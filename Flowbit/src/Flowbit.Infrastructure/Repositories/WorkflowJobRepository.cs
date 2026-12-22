@@ -1545,7 +1545,26 @@ public sealed class WorkflowJobRepository(
     public async Task<WorkflowJobQueueStatisticsRecord> GetQueueStatisticsAsync(
         CancellationToken cancellationToken)
     {
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        // The API's job statistics route reads this while its request holds the scope's
+        // connection (IScopeConnection), so it uses that connection: one of its own would be a
+        // second from the same pool, and requests that each held one while waiting for a second
+        // could exhaust the pool and wait on one another.
+        var database = dbContext.Database;
+        await database.OpenConnectionAsync(cancellationToken);
+        try
+        {
+            return await ReadQueueStatisticsAsync((NpgsqlConnection)database.GetDbConnection(), cancellationToken);
+        }
+        finally
+        {
+            await database.CloseConnectionAsync();
+        }
+    }
+
+    private static async Task<WorkflowJobQueueStatisticsRecord> ReadQueueStatisticsAsync(
+        NpgsqlConnection connection,
+        CancellationToken cancellationToken)
+    {
         // The share jobs of split signal broadcasts (EVENT-04G) are left out: a Worker holds
         // them back on purpose while its share slots are busy, so counted as runnable they would
         // read as a backlog the Worker cannot clear. The signal gauges show their pending work.

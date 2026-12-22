@@ -18,30 +18,32 @@ public static class FlowbitEndpointMappingExtensions
             .WithDescription("Redirects to Swagger UI when the development documentation surface is enabled.")
             .Produces(StatusCodes.Status302Found);
 
-        app.MapAuthenticationEndpoints();
-        app.MapLocalIdentityEndpoints();
-        app.MapWorkflowDefinitionEndpoints();
-        app.MapWorkflowInstanceEndpoints();
-        app.MapUserTaskEndpoints();
-        app.MapAdministrativeActionEndpoints();
-        app.MapInstanceAdministrativeActionEndpoints();
-        app.MapInstanceVersionChangeBatchEndpoints();
-        app.MapInstanceVariableUpdateEndpoints();
-        app.MapInstanceVariableUpdateBatchEndpoints();
-        app.MapTaskDistributionEndpoints();
-        app.MapMultiInstanceExecutionEndpoints();
-        app.MapNodeExecutionEndpoints();
-        app.MapWorkflowJobEndpoints();
-        app.MapUserDelegationEndpoints();
-        app.MapSettingsEndpoints();
-        app.MapAiModelEndpoints();
-        app.MapBusinessCalendarEndpoints();
-        app.MapRetentionEndpoints();
-        app.MapSharedVariableEndpoints();
-        app.MapSharedVariableClientEndpoints();
-        app.MapWebhookEndpoints();
-        app.MapSignalEndpoints();
-        app.MapSignalCatalogEndpoints();
+        // Every API request holds its scope's database connection while its handler runs.
+        var api = app.MapGroup(string.Empty).HoldScopeConnection();
+        api.MapAuthenticationEndpoints();
+        api.MapLocalIdentityEndpoints();
+        api.MapWorkflowDefinitionEndpoints();
+        api.MapWorkflowInstanceEndpoints();
+        api.MapUserTaskEndpoints();
+        api.MapAdministrativeActionEndpoints();
+        api.MapInstanceAdministrativeActionEndpoints();
+        api.MapInstanceVersionChangeBatchEndpoints();
+        api.MapInstanceVariableUpdateEndpoints();
+        api.MapInstanceVariableUpdateBatchEndpoints();
+        api.MapTaskDistributionEndpoints();
+        api.MapMultiInstanceExecutionEndpoints();
+        api.MapNodeExecutionEndpoints();
+        api.MapWorkflowJobEndpoints();
+        api.MapUserDelegationEndpoints();
+        api.MapSettingsEndpoints();
+        api.MapAiModelEndpoints();
+        api.MapBusinessCalendarEndpoints();
+        api.MapRetentionEndpoints();
+        api.MapSharedVariableEndpoints();
+        api.MapSharedVariableClientEndpoints();
+        api.MapWebhookEndpoints();
+        api.MapSignalEndpoints();
+        api.MapSignalCatalogEndpoints();
 
         return app;
     }

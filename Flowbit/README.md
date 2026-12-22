@@ -325,6 +325,15 @@ subscriptions. Without the savepoint, an update of a row that its transaction ha
 locked also runs under the transaction's own id; inside one, the replaced version kept
 a multixact, whose index entries PostgreSQL never marks dead during a scan.
 
+An API request holds one connection from the runtime pool while its handler runs
+(`ScopeConnectionFilter`, `IScopeConnection`), from its first statement, so its later
+statements, transactions, and snapshot reads share it, and gives it back before its
+response is written; a request that never reaches the database takes none. A request
+therefore never takes a second runtime connection while it holds one: code a request
+reaches reads through the context's connection. The AI assistant's turns and document
+extraction take connections only as they need them. See
+[database connections](../docs/deployment.md#database-connections) for sizing the pool.
+
 ### Reads at scale
 
 PERF-01 phase 2 made the inbox, task management, and the node-execution search cost

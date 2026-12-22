@@ -731,6 +731,22 @@ Storage follows the hybrid design:
     every other pending change inside its savepoint. A missed one is loud: the next
     statement fails with `25P02`. `SavepointSaveTests` covers the three duplicates, a
     failing ordinary save, and the `xmin` of the rows a task action updates.
+  - **One connection for a request.** `MapFlowbitApiEndpoints` maps every route inside a
+    group with `ScopeConnectionFilter`, which holds the request scope's connection through
+    `IScopeConnection` while the handler and its filters run, and releases it before the
+    response is written and after a throw. `ScopeConnection` sets
+    `AppDbContext.HoldsConnection`, and `HeldConnectionInterceptor` (added in the context's
+    `OnConfiguring`) suppresses Entity Framework's closes meanwhile, so the connection opened
+    for the first statement serves the rest and a request that never reaches the database
+    takes none; the release closes it. A host that registers no `IScopeConnection` passes
+    requests through. Inside a request,
+    never take a second connection from the runtime pool: read through the context's
+    connection, as `WorkflowJobRepository.GetQueueStatisticsAsync` does, or requests that each
+    hold one and wait for another can exhaust the pool (`ScopeConnectionTests` runs eight
+    requests on a pool of two). Release the connection before anything that waits on
+    something other than the database; a route that can run long without it is marked
+    `.WithoutScopeConnection()`, as the AI extract and turn routes are. Retention and
+    webhooks use pools of their own.
 
 - Workflow definitions are immutable/versioned JSONB snapshots in
   `workflow_definitions`. Each row also carries `WorkflowKey`, an indexed string

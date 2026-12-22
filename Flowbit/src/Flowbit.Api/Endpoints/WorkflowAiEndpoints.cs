@@ -20,15 +20,20 @@ public static class WorkflowAiEndpoints
             .Produces(401).Produces(403).Produces(503);
         group.MapGet("/ai/skill", Skill).Produces(200, contentType: "application/zip")
             .Produces(401).Produces(403);
+        // These three run for seconds to 30 minutes, mostly without the database, so they take a
+        // connection only while they use one.
         group.MapPost("/ai/extract", Extract).Accepts<IFormFile>("multipart/form-data")
             .Produces<AiDocumentExtractionDto>().Produces(400).Produces(401).Produces(403).Produces(413)
-            .Produces(415).Produces(429).Produces(503).Produces(504);
+            .Produces(415).Produces(429).Produces(503).Produces(504)
+            .WithoutScopeConnection();
         group.MapPost("/ai/turn", Turn).Accepts<AiTurnRequestDto>("application/json")
             .Produces<AiTurnResultDto>().Produces(400).Produces(401).Produces(403).Produces(409).Produces(413)
-            .Produces(415).Produces(429).Produces(502).Produces(503).Produces(504);
+            .Produces(415).Produces(429).Produces(502).Produces(503).Produces(504)
+            .WithoutScopeConnection();
         group.MapPost("/ai/turn/stream", TurnStream).Accepts<AiTurnRequestDto>("application/json")
             .Produces<AiRunEventDto>(200, contentType: "application/x-ndjson").Produces(400).Produces(401).Produces(403).Produces(409).Produces(413)
-            .Produces(415).Produces(429).Produces(502).Produces(503).Produces(504);
+            .Produces(415).Produces(429).Produces(502).Produces(503).Produces(504)
+            .WithoutScopeConnection();
         group.MapPost("/validate", Validate).Accepts<JsonElement>("application/json")
             .Produces<AiValidationResultDto>().Produces(400).Produces(401).Produces(403).Produces(413).Produces(415);
         return group;
