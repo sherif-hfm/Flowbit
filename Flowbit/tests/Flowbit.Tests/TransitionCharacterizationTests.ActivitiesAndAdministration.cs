@@ -129,11 +129,20 @@ public sealed partial class TransitionCharacterizationTests
     {
         await using var run = await StartAsync(67);
         var workflow = await run.ImportAsync("durable-jobs/02-retries-and-incident-recovery.json");
+        // A job's REST call runs between its stage and its finalization: while the job waits for the answer, no
+        // session of the database is in a transaction or runs a statement, so the call holds no lock.
+        var busyDuringCalls = new List<int>();
+        run.Services.DuringCall = async () => busyDuringCalls.Add(await run.ScalarAsync<int>(
+            """
+            SELECT count(*)::int FROM pg_stat_activity
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'
+            """));
 
         var instanceId = await run.StartAsync(ExampleRequester, workflow, new { scenario = "fail-once" });
         await run.DrainAsync();
         await run.ActAsync(ExampleOperator, workflow, instanceId, "USER_TASK_3", "FLOW_301");
 
+        Assert.Equal([0, 0], busyDuringCalls);
         Assert.Equal(2, run.Services.Calls("/retry"));
         Assert.Equal(2, await run.CountAsync("SELECT 1 FROM flowbit.workflow_job_attempts"));
         await run.ExpectStatusAsync(instanceId, "completed");

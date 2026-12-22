@@ -705,7 +705,11 @@ Storage follows the hybrid design:
     plain and with the board vote, and holds each request to its connections taken from
     the pool and its round trips (`DatabaseRoundTripCounter`: EF commands, savepoint
     statements, commits, rollbacks). A change that needs more must raise the budget in
-    the same commit; a change that needs less lowers it to what it reached.
+    the same commit; a change that needs less lowers it to what it reached. The
+    characterization harness counts the same for each Worker job it processes
+    (`CharacterizationRun.Jobs`), and `VerifyAsync` holds every job to its kind's
+    connections (`AssertJobConnections`); `FLOWBIT_JOB_PROFILE=<file>` lists every job
+    of a run with its counts.
   - **Characterization.** `TransitionCharacterizationTests` runs 54 scenarios, each in a
     database cloned from a migrated template, through an API host whose Worker jobs the
     test leases one at a time (`CharacterizationRun`), and compares every response and
@@ -746,7 +750,10 @@ Storage follows the hybrid design:
     requests on a pool of two). Release the connection before anything that waits on
     something other than the database; a route that can run long without it is marked
     `.WithoutScopeConnection()`, as the AI extract and turn routes are. Retention and
-    webhooks use pools of their own.
+    webhooks use pools of their own. A Worker job holds none: most kinds take one
+    connection as they are, and a hold for script, REST, call, and signal-delivery jobs
+    was measured in step 5 and gave no more jobs a second, so do not add one without a
+    new measurement. A durable REST job's call runs with no transaction open.
 
 - Workflow definitions are immutable/versioned JSONB snapshots in
   `workflow_definitions`. Each row also carries `WorkflowKey`, an indexed string

@@ -331,7 +331,9 @@ statements, transactions, and snapshot reads share it, and gives it back before 
 response is written; a request that never reaches the database takes none. A request
 therefore never takes a second runtime connection while it holds one: code a request
 reaches reads through the context's connection. The AI assistant's turns and document
-extraction take connections only as they need them. See
+extraction take connections only as they need them, and so does a Worker job: most
+kinds of job take one as they are, and holding one for the others was measured and
+gave no gain. See
 [database connections](../docs/deployment.md#database-connections) for sizing the pool.
 
 ### Reads at scale

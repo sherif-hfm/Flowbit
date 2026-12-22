@@ -28,6 +28,9 @@ internal sealed record CharacterizationActor(string Name, params string[] Roles)
 }
 
 /// <summary>A definition the run imported, with its node and flow ids by external id.</summary>
+/// <summary>One Worker job a run processed, and its database work.</summary>
+internal sealed record CharacterizedJob(string Kind, string Phase, string NodeType, DatabaseRoundTrips Work);
+
 internal sealed class CharacterizedWorkflow(long id, int version, JsonNode definition)
 {
     public long Id { get; } = id;
@@ -98,7 +101,9 @@ internal sealed class CharacterizationRun : IAsyncDisposable
     private readonly long definitionBase;
     private readonly WebApplicationFactory<Program> factory;
     private readonly HttpClient client;
+    private readonly DatabaseRoundTripCounter counter;
     private readonly List<(string Request, string Body)> responses = [];
+    private readonly List<CharacterizedJob> jobs = [];
 
     private CharacterizationRun(
         string scenario,
@@ -108,7 +113,8 @@ internal sealed class CharacterizationRun : IAsyncDisposable
         long definitionBase,
         NpgsqlDataSource dataSource,
         WebApplicationFactory<Program> factory,
-        CharacterizationServices services)
+        CharacterizationServices services,
+        DatabaseRoundTripCounter counter)
     {
         this.scenario = scenario;
         this.recordsDirectory = recordsDirectory;
@@ -118,6 +124,7 @@ internal sealed class CharacterizationRun : IAsyncDisposable
         DataSource = dataSource;
         this.factory = factory;
         Services = services;
+        this.counter = counter;
         client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
     }
 
@@ -127,6 +134,13 @@ internal sealed class CharacterizationRun : IAsyncDisposable
     public CharacterizationServices Services { get; }
 
     public IServiceProvider HostServices => factory.Services;
+
+    /// <summary>
+    /// Every Worker job the run processed, in order, with the connections it took from the pool and its round
+    /// trips. A job runs here as the Worker's dispatcher runs it: one scope and the job processor. The lease round
+    /// and the lease guard are the dispatcher's own and are not counted.
+    /// </summary>
+    public IReadOnlyList<CharacterizedJob> Jobs => jobs;
 
     /// <summary>
     /// Clones the template into a database of the scenario's own and starts an API host on it. The scenario's
@@ -153,8 +167,10 @@ internal sealed class CharacterizationRun : IAsyncDisposable
         }
 
         var services = new CharacterizationServices();
+        var counter = new DatabaseRoundTripCounter();
         var factory = fixture.Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(collection =>
         {
+            collection.AddDbContext<AppDbContext>((_, options) => options.AddInterceptors(counter.Interceptors));
             // The API reads its connection string while it registers services, so the pools are replaced here.
             collection.RemoveAll<NpgsqlDataSource>();
             collection.AddSingleton(_ => BuildDataSource(connection));
@@ -185,7 +201,7 @@ internal sealed class CharacterizationRun : IAsyncDisposable
         }));
 
         return new CharacterizationRun(
-            scenario, recordsDirectory, admin, databaseName, definitionBase, dataSource, factory, services);
+            scenario, recordsDirectory, admin, databaseName, definitionBase, dataSource, factory, services, counter);
     }
 
     // ---------------------------------------------------------------- requests
@@ -471,9 +487,24 @@ internal sealed class CharacterizationRun : IAsyncDisposable
 
     private async Task ProcessAsync(WorkflowJobLeaseRecord lease)
     {
-        await using var scope = factory.Services.CreateAsyncScope();
-        await scope.ServiceProvider.GetRequiredService<IWorkflowJobProcessor>()
-            .ProcessAsync(lease, CancellationToken.None);
+        counter.Reset();
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<IWorkflowJobProcessor>()
+                .ProcessAsync(lease, CancellationToken.None);
+        }
+
+        var job = new CharacterizedJob(lease.Job.Kind, lease.Job.Phase, lease.Job.NodeType, counter.Read());
+        jobs.Add(job);
+        // FLOWBIT_JOB_PROFILE names a file that collects every job of a run of the scenarios, to survey what each
+        // kind of job costs: scenario, kind, phase, node type, connections, commands, savepoints, commits, rollbacks.
+        if (Environment.GetEnvironmentVariable("FLOWBIT_JOB_PROFILE") is { Length: > 0 } profile)
+        {
+            var work = job.Work;
+            await File.AppendAllTextAsync(
+                profile,
+                $"{scenario}|{job.Kind}|{job.Phase}|{job.NodeType}|{work.Connections}|{work.Commands}|{work.Savepoints}|{work.Commits}|{work.Rollbacks}\n");
+        }
     }
 
     // ---------------------------------------------------------------- checks
@@ -527,9 +558,37 @@ internal sealed class CharacterizationRun : IAsyncDisposable
 
     // ---------------------------------------------------------------- the record
 
+    /// <summary>
+    /// Holds every job the run processed to the connections its kind takes from the pool, as counted in PERF-01
+    /// phase 5 step 5. A job whose work is one transaction takes one. A script or REST job stages, runs, and
+    /// finalizes in separate transactions with reads between them: up to four. A call's two messages take two,
+    /// and a multi-instance script item three. A signal delivery job with one recipient takes nine to eleven:
+    /// two for each page read, the empty page after the last included, about two for a delivery, one for each
+    /// recount, and one to complete. A held connection for a job was measured and not adopted: it took these to
+    /// one or two but gave no more jobs a second. A change that needs more raises a budget here.
+    /// </summary>
+    public void AssertJobConnections()
+    {
+        static int Budget(CharacterizedJob job) => job.Kind switch
+        {
+            WorkflowJobKinds.SignalBroadcastDeliver => 11,
+            WorkflowJobKinds.AsyncBefore => 4,
+            WorkflowJobKinds.MultiInstanceItem => 3,
+            WorkflowJobKinds.CallStart or WorkflowJobKinds.CallResume => 2,
+            _ => 1
+        };
+
+        var over = jobs
+            .Where(job => job.Work.Connections > Budget(job))
+            .Select(job => $"{job.Kind} at a {job.NodeType}: {job.Work}; budget {Budget(job)} connections")
+            .ToList();
+        Assert.True(over.Count == 0, $"{scenario}: jobs over their connection budget:\n" + string.Join('\n', over));
+    }
+
     /// <summary>Compares the responses and the database with the scenario's record, or writes the record.</summary>
     public async Task VerifyAsync()
     {
+        AssertJobConnections();
         var actual = await RenderAsync();
         var path = Path.Combine(recordsDirectory, scenario + ".txt");
         if (Environment.GetEnvironmentVariable(RecordVariable) == "1")
@@ -835,7 +894,20 @@ internal sealed class CharacterizationServices : IServiceTaskInvoker
 
     public List<string> Requests { get; } = [];
 
-    public Task<ServiceTaskResult> InvokeAsync(ServiceTaskRequest request, CancellationToken cancellationToken)
+    /// <summary>Runs at the start of every call, while the caller waits for its answer.</summary>
+    public Func<Task>? DuringCall { get; set; }
+
+    public async Task<ServiceTaskResult> InvokeAsync(ServiceTaskRequest request, CancellationToken cancellationToken)
+    {
+        if (DuringCall is { } duringCall)
+        {
+            await duringCall();
+        }
+
+        return await AnswerAsync(request);
+    }
+
+    private Task<ServiceTaskResult> AnswerAsync(ServiceTaskRequest request)
     {
         var path = new Uri(request.Url).AbsolutePath;
         int call;
