@@ -336,6 +336,28 @@ kinds of job take one as they are, and holding one for the others was measured a
 gave no gain. See
 [database connections](../docs/deployment.md#database-connections) for sizing the pool.
 
+The engine leaves out a statement that has nothing to do. `DefinitionRuntimeFacts`,
+cached for each immutable definition, records what the definition can never need:
+
+| Left out | When |
+| --- | --- |
+| The reads after routing for claim inheritance: the instance's history, its active tasks, and each task's token | No user task inherits its claim. |
+| The read of the active tasks, and of each task's token, for assignment inheritance | No user task inherits its assignee. |
+| The read of the active tokens for multi-instance user tasks to initialize | No user task is multi-instance. |
+| The read of the active tokens for inclusive merges to release | No inclusive gateway merges. |
+| The inbox-visibility statement of a task action or read | The task row has no visibility condition, for which the statement answers true. |
+| The cancellation of timer subscriptions and timer jobs when a token leaves a node | The node is no timer event and hosts no timer boundary. |
+| The cancellation of conditional-boundary subscriptions when a token leaves a node | The definition has no conditional boundary. |
+| The cancellation of signal subscriptions when a token leaves a node | The definition has no signal catch or boundary. |
+
+The three cancellations rely on stored rows: a token owns a subscription only for the
+node it rests on, and a version change is refused while the boundary of an open
+subscription is missing or changed, so a definition's facts always cover the
+subscriptions of its instances. Instance cancellation, a cancelled gateway scope,
+terminate and error end events, and a boundary that interrupts its host still send
+every cancellation. `WorkflowDiagnostics:VerifySkips` is for test hosts: it runs each
+statement after all and fails the request or job when the statement would have had work.
+
 ### Reads at scale
 
 PERF-01 phase 2 made the inbox, task management, and the node-execution search cost

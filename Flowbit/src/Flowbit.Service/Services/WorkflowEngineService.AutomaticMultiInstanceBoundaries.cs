@@ -25,7 +25,7 @@ public sealed partial class WorkflowEngineService
             _ = await engine.DrainAutomaticMultiInstanceNotificationsAsync(instance, body, definition, Actor(body), ct);
 
         public Task CloseHostSubscriptionsAsync(AutomaticMultiInstanceRecord body, CancellationToken ct) =>
-            engine.CloseAutomaticMultiInstanceBoundariesAsync(instance.Id, body.TokenId, definition, ct);
+            engine.CloseAutomaticMultiInstanceBoundariesAsync(instance, body.TokenId, body.NodeId, definition, ct);
 
         public Task AbandonItemCallsAsync(AutomaticMultiInstanceRecord body, CancellationToken ct) =>
             engine.AbandonAutomaticCallsForTokensAsync(instance.Id, [body.TokenId], ct);
@@ -309,8 +309,10 @@ public sealed partial class WorkflowEngineService
     }
 
     internal Task CloseAutomaticMultiInstanceBoundariesAsync(
-        long instanceId, long tokenId, WorkflowModel definition, CancellationToken cancellationToken) =>
-        CancelAttachedBoundaryWaitsAsync(instanceId, [tokenId], cancellationToken, definition);
+        WorkflowInstanceRecord instance, long tokenId, int hostNodeId, WorkflowModel definition,
+        CancellationToken cancellationToken) =>
+        CancelAttachedBoundaryWaitsAsync(
+            instance, definition, tokenId, GetFlowNode(definition, hostNodeId), cancellationToken);
 
     private async Task CancelAutomaticBodyForBoundaryAsync(
         ExecutionTokenRecord token, string reason, CancellationToken cancellationToken)

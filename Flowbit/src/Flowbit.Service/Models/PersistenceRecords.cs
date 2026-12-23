@@ -352,6 +352,12 @@ public sealed record UserTaskRecord(
     public int? Priority { get; init; }
 
     /// <summary>
+    /// Whether the stored row names an inbox-visibility condition. Null means the reader
+    /// did not say, and the task must then be treated as if it may have one.
+    /// </summary>
+    public bool? HasInboxVisibilityCondition { get; init; }
+
+    /// <summary>
     /// Request-local delegation metadata populated by actor-scoped repository
     /// queries. It is not part of the persisted user-task row.
     /// </summary>

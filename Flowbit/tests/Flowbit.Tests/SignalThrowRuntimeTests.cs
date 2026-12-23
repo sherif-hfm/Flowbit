@@ -401,7 +401,7 @@ public sealed partial class SignalThrowRuntimeTests(PostgresApiFixture fixture)
                 .Concat(fixture.CommandCounter.NonQueryCommandTexts)
                 .ToArray();
             Assert.NotEmpty(statements);
-            Assert.DoesNotContain(statements, text => text.Contains("signal_", StringComparison.Ordinal));
+            Assert.DoesNotContain(statements, text => text.Contains("signal_", StringComparison.Ordinal) && !CheckedSkips.IsSignalCancellationCheck(text));
         }
         finally
         {

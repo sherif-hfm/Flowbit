@@ -100,16 +100,40 @@ public sealed partial class WorkflowEngineService
             values);
     }
 
-    private Task<bool> IsUserTaskInboxVisibleAsync(
-        long taskId,
+    /// <summary>
+    /// Whether the task's inbox-visibility condition lets the actor see it. The statement
+    /// answers true for a task without a condition, so it is left out when the task row
+    /// the request holds says it has none.
+    /// </summary>
+    private async Task<bool> IsUserTaskInboxVisibleAsync(
+        UserTaskRecord task,
         ActorContext actor,
         InboxVisibilityEvaluationContext visibilityContext,
-        CancellationToken cancellationToken) =>
-        runtime.IsUserTaskVisibleAsync(
-            taskId,
+        CancellationToken cancellationToken)
+    {
+        var skipped = task.HasInboxVisibilityCondition == false;
+        if (skipped && !VerifySkips)
+        {
+            return true;
+        }
+
+        var visible = await runtime.IsUserTaskVisibleAsync(
+            task.Id,
             visibilityContext,
             actor.ActingFor,
             cancellationToken);
+        if (skipped)
+        {
+            if (!visible)
+            {
+                throw SkipVerification.Refuted(
+                    $"Skipped inbox-visibility check would have hidden user task #{task.Id} "
+                    + $"of instance #{task.InstanceId}.");
+            }
+            SkipVerification.Held();
+        }
+        return visible;
+    }
 
     private Task<bool> IsUserTaskNodeInboxVisibleAsync(
         long instanceId,

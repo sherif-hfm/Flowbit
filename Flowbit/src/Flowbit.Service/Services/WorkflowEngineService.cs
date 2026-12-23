@@ -42,7 +42,8 @@ public sealed partial class WorkflowEngineService(
     ISignalSubscriptionRepository? signalSubscriptions = null,
     ISignalBroadcastRepository? signalBroadcasts = null,
     SignalBroadcastWriter? signalBroadcastWriter = null,
-    ISignalCatalogRepository? signalCatalog = null)
+    ISignalCatalogRepository? signalCatalog = null,
+    WorkflowDiagnosticsOptions? diagnosticsOptions = null)
     : IWorkflowEngineService, IWorkflowJobProcessor,
       IInstanceVersionChangeBatchExecutor, IConditionalEventRuntimeCoordinator,
       IAdministrativeActionExecutor
@@ -2168,7 +2169,7 @@ public sealed partial class WorkflowEngineService(
             visibilityContext.AsOf);
         var executionActor = access?.ExecutionActor ?? actor;
         if (!await IsUserTaskInboxVisibleAsync(
-                task.Id, executionActor, visibilityContext, cancellationToken))
+                task, executionActor, visibilityContext, cancellationToken))
         {
             return null;
         }
@@ -2204,7 +2205,7 @@ public sealed partial class WorkflowEngineService(
             visibilityContext.AsOf);
         var executionActor = access?.ExecutionActor ?? actor;
         if (!await IsUserTaskInboxVisibleAsync(
-                task.Id, executionActor, visibilityContext, cancellationToken))
+                task, executionActor, visibilityContext, cancellationToken))
         {
             return null;
         }
@@ -2291,7 +2292,7 @@ public sealed partial class WorkflowEngineService(
             visibilityContext.AsOf);
         var visibilityActor = access?.ExecutionActor ?? actor;
         if (!await IsUserTaskInboxVisibleAsync(
-                task.Id, visibilityActor, visibilityContext, cancellationToken))
+                task, visibilityActor, visibilityContext, cancellationToken))
         {
             return null;
         }
@@ -2381,7 +2382,7 @@ public sealed partial class WorkflowEngineService(
         var executionActor = access?.ExecutionActor ?? actor;
         if (!mayOverride
             && !await IsUserTaskInboxVisibleAsync(
-                task.Id, executionActor, visibilityContext, cancellationToken))
+                task, executionActor, visibilityContext, cancellationToken))
         {
             return null;
         }
@@ -3165,7 +3166,7 @@ public sealed partial class WorkflowEngineService(
             visibilityContext.AsOf);
         var executionActor = access?.ExecutionActor ?? actor;
         if (!await IsUserTaskInboxVisibleAsync(
-                task.Id, executionActor, visibilityContext, cancellationToken))
+                task, executionActor, visibilityContext, cancellationToken))
         {
             return null;
         }
@@ -3508,20 +3509,22 @@ public sealed partial class WorkflowEngineService(
                 userTaskId: userTaskId,
                 administrativeBatch: administrativeBatch);
             await CancelAttachedBoundaryWaitsAsync(
-                instance.Id,
-                [token.Id],
-                cancellationToken,
-                workflow.Definition);
+                instance,
+                workflow.Definition,
+                token.Id,
+                node,
+                cancellationToken);
             await unitOfWork.SaveChangesAsync(cancellationToken);
             return await runtime.GetInstanceAsync(instance.Id, cancellationToken)
                 ?? waitingInstance;
         }
 
         await CancelAttachedBoundaryWaitsAsync(
-            instance.Id,
-            [token.Id],
-            cancellationToken,
-            workflow.Definition);
+            instance,
+            workflow.Definition,
+            token.Id,
+            node,
+            cancellationToken);
         var nextNode = GetFlowNode(workflow.Definition, winning.TargetRef);
         var targetTokenStatus = BpmnFlowNodeTypes.IsErrorEnd(nextNode.Type)
             ? ExecutionTokenRecordStatuses.Faulted
@@ -3742,7 +3745,7 @@ public sealed partial class WorkflowEngineService(
                 visibilityContext.AsOf);
             executionActor = access?.ExecutionActor ?? actor;
             if (!await IsUserTaskInboxVisibleAsync(
-                    task.Id, executionActor, visibilityContext, cancellationToken))
+                    task, executionActor, visibilityContext, cancellationToken))
             {
                 return null;
             }
@@ -4007,10 +4010,11 @@ public sealed partial class WorkflowEngineService(
                 userTaskId: task.Id,
                 administrativeBatch: administrativeBatch);
             await CancelAttachedBoundaryWaitsAsync(
-                instance.Id,
-                [token.Id],
-                cancellationToken,
-                workflow.Definition);
+                instance,
+                workflow.Definition,
+                token.Id,
+                node,
+                cancellationToken);
             if (administrativeBatch is not null)
             {
                 await CompleteAdministrativeBatchItemAsync(
@@ -4055,10 +4059,11 @@ public sealed partial class WorkflowEngineService(
         var nextContext = WithContext(
             flowContext, executionActor, taskInstance, workflow.Definition, nextNode);
         await CancelAttachedBoundaryWaitsAsync(
-            instance.Id,
-            [token.Id],
-            cancellationToken,
-            workflow.Definition);
+            instance,
+            workflow.Definition,
+            token.Id,
+            node,
+            cancellationToken);
         await runtime.UpdateExecutionTokenAsync(
             token.Id,
             ToSnapshot(nextNode, nextContext, instance.Id, workflow.Definition),
@@ -4387,10 +4392,11 @@ public sealed partial class WorkflowEngineService(
 
             var nextContext = WithContext(stored, actor, tokenInstance, workflow.Definition, nextNode);
             await CancelAttachedBoundaryWaitsAsync(
-            instance.Id,
-            [token.Id],
-            cancellationToken,
-            workflow.Definition);
+                instance,
+                workflow.Definition,
+                token.Id,
+                node,
+                cancellationToken);
             await runtime.UpdateExecutionTokenAsync(
             token.Id,
             ToSnapshot(nextNode, nextContext, instance.Id, workflow.Definition),
@@ -5983,10 +5989,11 @@ public sealed partial class WorkflowEngineService(
                     actor.DelegationId,
                     actorClaims: actor.AuditClaims);
                 await CancelAttachedBoundaryWaitsAsync(
-                    instance.Id,
-                    [token.Id],
-                    cancellationToken,
-                    definition);
+                    instance,
+                    definition,
+                    token.Id,
+                    currentNode,
+                    cancellationToken);
                 await runtime.UpdateExecutionTokenAsync(
                     token.Id,
                     ToSnapshot(boundary),
@@ -6022,10 +6029,11 @@ public sealed partial class WorkflowEngineService(
                     actor,
                     cancellationToken);
                 await CancelAttachedBoundaryWaitsAsync(
-                    instance.Id,
-                    [token.Id],
-                    cancellationToken,
-                    definition);
+                    instance,
+                    definition,
+                    token.Id,
+                    currentNode,
+                    cancellationToken);
                 continue;
             }
 
@@ -6654,6 +6662,14 @@ public sealed partial class WorkflowEngineService(
         ISet<long> forceDurableTokenIds,
         CancellationToken cancellationToken)
     {
+        // Without an inclusive gateway that merges no token can wait at one, so the read
+        // of the active tokens is left out.
+        var mayMerge = FactsFor(instance, definition).HasInclusiveMerges;
+        if (!mayMerge && !VerifySkips)
+        {
+            return false;
+        }
+
         var nodeById = definition.FlowNodes.ToDictionary(node => node.Id);
         var activeTokens = await runtime.ListExecutionTokensAsync(
             instance.Id,
@@ -6670,6 +6686,12 @@ public sealed partial class WorkflowEngineService(
                                  nodeId).Count == 1)
             .OrderBy(nodeId => nodeId)
             .ToList();
+        if (!mayMerge)
+        {
+            RequireNoSkippedWork(
+                waitingJoinIds.Count > 0, "the active tokens for inclusive merges", instance);
+            return false;
+        }
 
         var released = false;
         foreach (var joinId in waitingJoinIds)
@@ -8246,10 +8268,11 @@ public sealed partial class WorkflowEngineService(
         if (!BpmnFlowNodeTypes.IsTimer(currentNode.Type))
         {
             await CancelAttachedBoundaryWaitsAsync(
-                instance.Id,
-                [token.Id],
-                cancellationToken,
-                definition);
+                instance,
+                definition,
+                token.Id,
+                currentNode,
+                cancellationToken);
         }
         await runtime.UpdateExecutionTokenAsync(
             token.Id,
@@ -8595,17 +8618,31 @@ public sealed partial class WorkflowEngineService(
             return;
         }
 
-        var tokens = await runtime.ListExecutionTokensAsync(
-            instance.Id, ExecutionTokenRecordStatuses.Active, cancellationToken);
         var chainCount = WorkflowAutomaticActivationGuard.ResetAfterExternalWaitOrTrigger();
-        foreach (var token in tokens)
+        // Without a multi-instance user task no token can rest on one, so the read of the
+        // active tokens is left out.
+        var mayRestOnOne = FactsFor(instance, definition).HasMultiInstanceUserTasks;
+        if (mayRestOnOne || VerifySkips)
         {
-            var node = GetFlowNode(definition, token.NodeId);
-            if (BpmnFlowNodeTypes.IsUserTask(node.Type) && node.MultiInstance is not null)
+            var tokens = await runtime.ListExecutionTokensAsync(
+                instance.Id, ExecutionTokenRecordStatuses.Active, cancellationToken);
+            foreach (var token in tokens)
             {
-                await EnsureMultiInstanceInitializedForTokenAsync(
-                    instance, token, node, definition, actor, cancellationToken);
-                chainCount = Math.Max(chainCount, token.AutomaticActivationCount);
+                var node = GetFlowNode(definition, token.NodeId);
+                if (DefinitionRuntimeFacts.IsMultiInstanceUserTask(node))
+                {
+                    if (!mayRestOnOne)
+                    {
+                        RequireNoSkippedWork(true, "the active tokens for multi-instance tasks", instance);
+                    }
+                    await EnsureMultiInstanceInitializedForTokenAsync(
+                        instance, token, node, definition, actor, cancellationToken);
+                    chainCount = Math.Max(chainCount, token.AutomaticActivationCount);
+                }
+            }
+            if (!mayRestOnOne)
+            {
+                RequireNoSkippedWork(false, "the active tokens for multi-instance tasks", instance);
             }
         }
 
@@ -8758,6 +8795,14 @@ public sealed partial class WorkflowEngineService(
             return instance;
         }
 
+        // Without a user task that inherits its assignee, the read of the active tasks
+        // and of each task's token is left out.
+        var inherits = FactsFor(instance, definition).HasAssignmentInheritance;
+        if (!inherits && !VerifySkips)
+        {
+            return instance;
+        }
+
         var latestUpdate = instance.UpdatedAt;
         var tasks = await runtime.ListUserTasksAsync(
             instance.Id, UserTaskRecordStatuses.Active, cancellationToken);
@@ -8772,14 +8817,15 @@ public sealed partial class WorkflowEngineService(
             }
 
             var node = GetFlowNode(definition, task.NodeId);
-            if (!BpmnFlowNodeTypes.IsUserTask(node.Type)
-                || !node.RequiresAssignment
-                || node.AssignmentMode == AssignmentModes.Fresh
-                || node.MultiInstance is not null
+            if (!DefinitionRuntimeFacts.InheritsAssignment(node)
                 || !task.RequiresAssignment
                 || task.Assignee is not null)
             {
                 continue;
+            }
+            if (!inherits)
+            {
+                RequireNoSkippedWork(true, "the active tasks for assignment inheritance", instance);
             }
 
             var sourceNodeId = node.AssignmentMode == AssignmentModes.FromNode
@@ -8856,6 +8902,10 @@ public sealed partial class WorkflowEngineService(
                 instance.Id, node.AssignmentMode, node.Id, task.Id, candidate, source.UserTaskId);
         }
 
+        if (!inherits)
+        {
+            RequireNoSkippedWork(false, "the active tasks for assignment inheritance", instance);
+        }
         return instance with { UpdatedAt = latestUpdate };
     }
 
@@ -8870,6 +8920,14 @@ public sealed partial class WorkflowEngineService(
         CancellationToken cancellationToken)
     {
         if (instance.Status != WorkflowInstanceStatuses.Running)
+        {
+            return instance;
+        }
+
+        // Without a user task that inherits its claim, the read of the whole history, of
+        // the active tasks, and of each task's token is left out.
+        var inherits = FactsFor(instance, definition).HasClaimInheritance;
+        if (!inherits && !VerifySkips)
         {
             return instance;
         }
@@ -8890,14 +8948,15 @@ public sealed partial class WorkflowEngineService(
             }
 
             var node = GetFlowNode(definition, task.NodeId);
-            if (!BpmnFlowNodeTypes.IsUserTask(node.Type)
-                || node.ClaimMode == ClaimModes.Fresh
-                || node.RequiresAssignment
-                || node.MultiInstance is not null
+            if (!DefinitionRuntimeFacts.InheritsClaim(node)
                 || task.Assignee is not null
                 || !task.RequiresClaim)
             {
                 continue;
+            }
+            if (!inherits)
+            {
+                RequireNoSkippedWork(true, "the history and active tasks for claim inheritance", instance);
             }
 
             // SequenceFlowId/ActionId is also populated for gateway audit rows, so
@@ -8941,6 +9000,10 @@ public sealed partial class WorkflowEngineService(
                 instance.Id, node.ClaimMode, claimant, node.Id, task.Id);
         }
 
+        if (!inherits)
+        {
+            RequireNoSkippedWork(false, "the history and active tasks for claim inheritance", instance);
+        }
         return instance with
         {
             ClaimedBy = representativeClaimant ?? instance.ClaimedBy,

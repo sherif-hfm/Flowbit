@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Flowbit.Infrastructure.Data;
+using Flowbit.Service.Services;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -25,47 +26,49 @@ public sealed class PurchaseRequestBudgetTests(PostgresApiFixture fixture, ITest
     // Measured after phase 5's step 4, which holds one connection for each request: 130 connections at 6419f6a,
     // whose counts equal the phase 5 evidence's trace, and 203 with the board vote. Step 3 turned EF's automatic
     // savepoints off, 56 round trips fewer than 538; the start keeps one savepoint for the reminder's timer
-    // subscription and one for its job. A read is held to its kind's count on its path; each task action has its
-    // own budget. "flows.vote" reads a board member's multi-instance item. The totals leave out the load test's two
-    // reads of the definition at its start.
+    // subscription and one for its job. Step 6 left out the statements with nothing to do, 52 round trips fewer than
+    // 482 and 62 fewer than 644: the showcase has no conditional boundary, no signal wait, no inclusive merge, and no
+    // inbox-visibility condition, and only its manager's task has a timer boundary. A read is held to its kind's
+    // count on its path; each task action has its own budget. "flows.vote" reads a board member's multi-instance
+    // item. The totals leave out the load test's two reads of the definition at its start.
     private static readonly IReadOnlyDictionary<string, Budget> PlainBudgets = new Dictionary<string, Budget>
     {
-        ["start"] = new(1, 51),
+        ["start"] = new(1, 45),
         ["inboxPage"] = new(1, 6),
         ["inboxFind"] = new(1, 6),
-        ["flows"] = new(1, 11),
-        ["claim"] = new(1, 27),
+        ["flows"] = new(1, 10),
+        ["claim"] = new(1, 26),
         ["manageSearch"] = new(1, 8),
         ["assign"] = new(1, 13),
         ["detail"] = new(1, 16),
-        ["approve"] = new(1, 90),
-        ["budget"] = new(1, 59),
-        ["supplier"] = new(1, 78),
-        ["order"] = new(1, 48)
+        ["approve"] = new(1, 70),
+        ["budget"] = new(1, 52),
+        ["supplier"] = new(1, 68),
+        ["order"] = new(1, 44)
     };
 
-    private static readonly Budget PlainTotal = new(21, 482);
+    private static readonly Budget PlainTotal = new(21, 430);
 
     private static readonly IReadOnlyDictionary<string, Budget> BoardBudgets = new Dictionary<string, Budget>
     {
-        ["start"] = new(1, 51),
+        ["start"] = new(1, 45),
         ["inboxPage"] = new(1, 6),
         ["inboxFind"] = new(1, 6),
-        ["flows"] = new(1, 11),
-        ["flows.vote"] = new(1, 14),
-        ["claim"] = new(1, 27),
+        ["flows"] = new(1, 10),
+        ["flows.vote"] = new(1, 13),
+        ["claim"] = new(1, 26),
         ["manageSearch"] = new(1, 8),
         ["assign"] = new(1, 13),
         ["detail"] = new(1, 18),
-        ["approve"] = new(1, 76),
-        ["vote.first"] = new(1, 35),
-        ["vote.second"] = new(1, 81),
-        ["budget"] = new(1, 61),
-        ["supplier"] = new(1, 80),
-        ["order"] = new(1, 50)
+        ["approve"] = new(1, 65),
+        ["vote.first"] = new(1, 34),
+        ["vote.second"] = new(1, 65),
+        ["budget"] = new(1, 54),
+        ["supplier"] = new(1, 70),
+        ["order"] = new(1, 46)
     };
 
-    private static readonly Budget BoardTotal = new(29, 644);
+    private static readonly Budget BoardTotal = new(29, 582);
 
     [Fact]
     public async Task A_plain_purchase_request_stays_within_its_budget()
@@ -153,7 +156,11 @@ public sealed class PurchaseRequestBudgetTests(PostgresApiFixture fixture, ITest
         {
             var counter = new DatabaseRoundTripCounter();
             var factory = fixture.Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
-                services.AddDbContext<AppDbContext>((_, options) => options.AddInterceptors(counter.Interceptors))));
+            {
+                services.AddDbContext<AppDbContext>((_, options) => options.AddInterceptors(counter.Interceptors));
+                // The budgets are a production host's: a run with checked skips on sends every skipped statement.
+                services.AddSingleton(new WorkflowDiagnosticsOptions());
+            }));
             var run = new BudgetRun(factory, counter);
             await run.PublishAsync();
             return run;

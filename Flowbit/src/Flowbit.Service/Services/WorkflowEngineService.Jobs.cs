@@ -542,32 +542,6 @@ public sealed partial class WorkflowEngineService
 
     private readonly record struct TimerExpressionResolution(DateTimeOffset DueAt, string? Problem);
 
-    private async Task CancelAttachedBoundaryWaitsAsync(
-        long instanceId,
-        IReadOnlyCollection<long> tokenIds,
-        CancellationToken cancellationToken,
-        WorkflowModel? definition = null)
-    {
-        await timerSubscriptions.CancelByTokenIdsAsync(
-            instanceId,
-            tokenIds,
-            cancellationToken);
-        if (conditionalBoundarySubscriptions is not null)
-        {
-            await conditionalBoundarySubscriptions.CancelByTokenIdsAsync(
-                instanceId,
-                tokenIds,
-                cancellationToken);
-        }
-        await CancelSignalSubscriptionsAsync(instanceId, tokenIds, definition, cancellationToken);
-        await jobs.CancelTimerJobsByTokenIdsAsync(
-            instanceId,
-            tokenIds,
-            _processingJobId,
-            "hostCompleted",
-            cancellationToken);
-    }
-
     private async Task CancelDurableWorkForTokensAsync(
         long instanceId,
         IReadOnlyCollection<long> tokenIds,

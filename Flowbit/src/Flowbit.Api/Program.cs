@@ -366,6 +366,12 @@ try
     callActivityOptions.Validate();
     builder.Services.AddSingleton(callActivityOptions);
 
+    // For test hosts only: it runs every statement the engine would leave out.
+    var diagnosticsOptions = builder.Configuration
+        .GetSection(WorkflowDiagnosticsOptions.SectionName)
+        .Get<WorkflowDiagnosticsOptions>() ?? new WorkflowDiagnosticsOptions();
+    builder.Services.AddSingleton(diagnosticsOptions);
+
     // The API validates destinations and protects secrets; the Worker sends.
     var webhookOptions = builder.Configuration
         .GetSection(WebhookOptions.SectionName)
@@ -407,6 +413,11 @@ try
         app.Logger.LogWarning(
             "The database connection string sets no Maximum Pool Size, so this API may open Npgsql's default of {Default} connections, PostgreSQL's default max_connections. Set Maximum Pool Size so the pools of every API and Worker fit below the server's limit.",
             100);
+    }
+    if (diagnosticsOptions.VerifySkips)
+    {
+        app.Logger.LogWarning(
+            "WorkflowDiagnostics:VerifySkips is on: this API runs every statement the engine would leave out and fails a request when one would have had work. It is for test hosts only.");
     }
 
     app.UseSerilogRequestLogging();

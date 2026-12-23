@@ -24,6 +24,10 @@ public sealed class DefinitionPlanCacheEvictionTests
     public Task TimerExpressionPlanCacheEvictsUnderConcurrentReadsWithoutFailing() =>
         FloodAsync(-2_000_000_000L, id => TimerExpressionPlanCache.Get(id, Definition()));
 
+    [Fact]
+    public Task DefinitionRuntimeFactsCacheEvictsUnderConcurrentReadsWithoutFailing() =>
+        FloodAsync(-3_000_000_000L, id => DefinitionRuntimeFactsCache.Get(id, Definition()));
+
     private static async Task FloodAsync(long firstId, Action<long> get)
     {
         using var start = new ManualResetEventSlim(false);

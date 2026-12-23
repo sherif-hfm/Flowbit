@@ -7052,7 +7052,8 @@ public sealed partial class WorkflowRuntimeRepository(
             CompletionReason = entity.CompletionReason,
             AdministrativeActionBatchId = entity.AdministrativeActionBatchId,
             DueAt = entity.DueAt,
-            Priority = entity.Priority
+            Priority = entity.Priority,
+            HasInboxVisibilityCondition = entity.InboxVisibilityConditionId is not null
         };
 
     private static NodeExecutionRecord ToRecord(NodeExecutionEntity entity) =>

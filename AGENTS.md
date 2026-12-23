@@ -720,8 +720,8 @@ Storage follows the hybrid design:
     else. Record again (`FLOWBIT_RECORD_CHARACTERIZATION=1`) only for an intended change
     of what transitions write, review the diff as that change, and never edit a record by
     hand. Scenario definitions get ids from `900000000 + number * 1000`, because
-    `GatewayTopologyCache` and `TimerExpressionPlanCache` are static and keyed by the
-    definition id alone; give a new scenario a number of its own.
+    `GatewayTopologyCache`, `TimerExpressionPlanCache`, and `DefinitionRuntimeFactsCache`
+    are static and keyed by the definition id alone; give a new scenario a number of its own.
   - **No automatic savepoints.** `AppDbContext` turns EF's automatic savepoint off in its
     constructor, for every host, so a save inside a transaction sends its batches and
     nothing else: two round trips fewer for each save, and the rows a transaction locked
@@ -754,6 +754,41 @@ Storage follows the hybrid design:
     connection as they are, and a hold for script, REST, call, and signal-delivery jobs
     was measured in step 5 and gave no more jobs a second, so do not add one without a
     new measurement. A durable REST job's call runs with no transaction open.
+  - **Statements with nothing to do.** `DefinitionRuntimeFacts`, cached by immutable
+    definition id in `DefinitionRuntimeFactsCache` beside `GatewayTopologyCache`, says
+    what a definition can never need, and the engine leaves that statement out.
+    - **By the definition:** the reads after routing for claim inheritance (the whole
+      history, the active tasks, and each task's token), for assignment inheritance, for
+      multi-instance user tasks to initialize, and for inclusive merges to release. Each
+      fact is built from the node test the engine applies to the rows it reads
+      (`InheritsClaim`, `InheritsAssignment`, `IsMultiInstanceUserTask`); change a test
+      there, never in the engine's loop alone.
+    - **By the task row:** the inbox-visibility statement, when the `UserTaskRecord` the
+      request holds has `HasInboxVisibilityCondition == false`. Null means the reader did
+      not say, and the statement runs; only `ToRecord(UserTaskEntity)` sets it.
+    - **By what is stored:** where a token leaves a node
+      (`CancelAttachedBoundaryWaitsAsync`, which takes that node), the cancellation of
+      timer subscriptions and timer jobs unless the node is a timer event or hosts a timer
+      boundary (`MayOwnTimers`), of conditional-boundary subscriptions unless the
+      definition has a conditional boundary, and of signal subscriptions unless it has a
+      signal wait. The version-change blockers for open subscriptions
+      (`open_timer_node_missing`, `attached_timer_contract_changed`, and the
+      conditional-boundary pair) keep these true. Instance cancellation, a cancelled
+      gateway scope, terminate and error ends, and a boundary interrupt
+      (`CancelDurableWorkForTokensAsync`, `InterruptBoundaryHostAsync`) still send every
+      cancellation.
+    - **A new kind of row that a token or an instance can own** needs its cancellation
+      where a token leaves a node, and a fact with a checked skip if that cancellation is
+      to be left out. A new place that creates a timer subscription for a token must make
+      `MayOwnTimers` true for the node the token rests on.
+    - **Checked skips.** `WorkflowDiagnostics:VerifySkips`, for test hosts only (the API
+      and the Worker warn at startup), runs every skipped statement after all and throws
+      `SkippedStatementException` when it changes a row or its result would have led to
+      work. After changing a skip, run the full suite and both browser suites with
+      `WorkflowDiagnostics__VerifySkips=true`; `FLOWBIT_SKIP_PROFILE=<file>` makes the
+      test process write how many skips it verified and each one it refuted.
+      `SkippedStatementTests` holds each skip's boundary case and provokes two refusals
+      on purpose, and `PurchaseRequestBudgetTests` pins its host to the unchecked mode.
 
 - Workflow definitions are immutable/versioned JSONB snapshots in
   `workflow_definitions`. Each row also carries `WorkflowKey`, an indexed string

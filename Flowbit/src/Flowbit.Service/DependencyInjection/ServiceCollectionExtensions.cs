@@ -16,6 +16,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<AutomaticMultiInstanceCoordinator>();
         services.AddScoped<IAutomaticMultiInstanceQueryService, AutomaticMultiInstanceQueryService>();
         services.TryAddSingleton(new CallActivityOptions());
+        services.TryAddSingleton(new WorkflowDiagnosticsOptions());
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<IConditionalEventDefinitionAnalyzer, ConditionalEventDefinitionAnalyzer>();
         services.TryAddSingleton<IConditionalEventDependencyPlanCache, ConditionalEventDependencyPlanCache>();

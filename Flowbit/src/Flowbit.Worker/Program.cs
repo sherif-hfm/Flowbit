@@ -55,6 +55,12 @@ var callActivityOptions = builder.Configuration
 callActivityOptions.Validate();
 builder.Services.AddSingleton(callActivityOptions);
 
+// For test hosts only: it runs every statement the engine would leave out.
+var diagnosticsOptions = builder.Configuration
+    .GetSection(WorkflowDiagnosticsOptions.SectionName)
+    .Get<WorkflowDiagnosticsOptions>() ?? new WorkflowDiagnosticsOptions();
+builder.Services.AddSingleton(diagnosticsOptions);
+
 // Webhook delivery has its own send concurrency and PostgreSQL pool. The database
 // capture switch, not this file, decides whether lifecycle events are recorded.
 var webhookOptions = builder.Configuration
@@ -118,6 +124,11 @@ if (webhookOptions.DeliveryEnabled
         webhookOptions.ConnectionPoolSize,
         WebhookOptions.ReservedConnections,
         webhookOptions.RecommendedConnectionPoolSize);
+}
+if (diagnosticsOptions.VerifySkips)
+{
+    app.Logger.LogWarning(
+        "WorkflowDiagnostics:VerifySkips is on: this Worker runs every statement the engine would leave out and fails a job when one would have had work. It is for test hosts only.");
 }
 app.MapWorkerOperationalEndpoints();
 

@@ -698,7 +698,8 @@ public sealed partial class SignalThrowRuntimeTests
             await TakeAsync(instance.Id, 2, 201);
             var statements = fixture.CommandCounter.ReaderCommandTexts
                 .Concat(fixture.CommandCounter.NonQueryCommandTexts)
-                .Where(text => text.Contains("signal_subscriptions", StringComparison.Ordinal))
+                .Where(text => text.Contains("signal_subscriptions", StringComparison.Ordinal)
+                               && !CheckedSkips.IsSignalCancellationCheck(text))
                 .ToArray();
             var freeze = Assert.Single(statements);
             Assert.Contains("INSERT INTO flowbit.signal_deliveries", freeze, StringComparison.Ordinal);
@@ -726,7 +727,7 @@ public sealed partial class SignalThrowRuntimeTests
                 .Concat(fixture.CommandCounter.NonQueryCommandTexts)
                 .ToArray();
             Assert.NotEmpty(statements);
-            Assert.DoesNotContain(statements, text => text.Contains("signal_", StringComparison.Ordinal));
+            Assert.DoesNotContain(statements, text => text.Contains("signal_", StringComparison.Ordinal) && !CheckedSkips.IsSignalCancellationCheck(text));
         }
         finally
         {

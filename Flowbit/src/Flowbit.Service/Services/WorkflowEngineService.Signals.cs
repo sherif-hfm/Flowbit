@@ -50,7 +50,7 @@ public sealed partial class WorkflowEngineService : ISignalDeliveryExecutor
         WorkflowModel definition,
         CancellationToken cancellationToken)
     {
-        if (signalSubscriptions is null || !SignalEventRules.HasSignalWaits(definition))
+        if (signalSubscriptions is null || !FactsFor(instance, definition).HasSignalWaits)
         {
             return;
         }
@@ -492,7 +492,7 @@ public sealed partial class WorkflowEngineService : ISignalDeliveryExecutor
         {
             // A token on a boundary has no waits of its own: an interrupted host's
             // were cancelled with its work, and a sibling never had any.
-            await CancelAttachedBoundaryWaitsAsync(instance.Id, [token.Id], cancellationToken, definition);
+            await CancelAttachedBoundaryWaitsAsync(instance, definition, token.Id, node, cancellationToken);
         }
         await runtime.UpdateExecutionTokenAsync(
             token.Id,
